@@ -15,8 +15,8 @@ use sqlparser::parser::Parser;
 
 use crate::catalog::{Catalog, TableSchema};
 use crate::exec::exec::{
-    AggFunc, Bitmap, ColumnRange, Expr, Filter, HashAggregate, Operator, Project, Scalar, Scan,
-    Sum, TableSource, Vector, VectorData,
+    AggFunc, Bitmap, ColumnRange, Expr, Filter, HashAggregate, Limit, Operator, Project, Scalar,
+    Scan, Sum, TableSource, Vector, VectorData,
 };
 use crate::storage::csv::{CsvTable, load_csv};
 use crate::storage::pax::{self, PaxFile};
@@ -35,6 +35,7 @@ const Q1_COLUMNS: [usize; 7] = [4, 5, 6, 7, 8, 9, 10];
 // `olap scans`            CSV vs PAX scan benchmarks
 // `olap q6 [runs]`        time TPC-H Q6 and print its answer
 // `olap q1`               run TPC-H Q1 once and print its 4 rows
+// `olap limit <n>`        Scan -> Limit(n) over all of lineitem; prints rows when n <= 20
 // `olap pushdown`         how many row groups a filter on l_orderkey skips
 // `olap pax 8,9 [runs]`   only scan those columns, so perf measures one workload
 //                         instead of the whole program (see docs/profiling.md)
@@ -55,6 +56,10 @@ fn main() {
         "scans" => scan_benchmarks(&csv_path, &pax_path, schema),
         "q6" => q6_benchmark(&pax_path, args.get(2)),
         "q1" => q1(&pax_path),
+        "limit" => match args.get(2) {
+            Some(n) => limit_demo(&pax_path, schema, n),
+            None => Err("usage: olap limit <n>".to_string()),
+        },
         "pushdown" => pushdown_demo(&pax_path),
         "pax" => match args.get(2) {
             Some(columns) => pax_only(&pax_path, schema.columns.len(), columns, args.get(3)),
@@ -302,6 +307,50 @@ fn q1(pax_path: &str) -> Result<(), String> {
         println!("{line}");
     }
     println!("{} rows in {:.3}s", lines.len(), elapsed.as_secs_f64());
+    Ok(())
+}
+
+// SELECT * FROM lineitem LIMIT n, as a plan: Scan over every column -> Limit(n).
+// Prints the rows only when n <= 20; always prints how many came out and how long it took.
+fn limit_demo(pax_path: &str, schema: &TableSchema, n: &str) -> Result<(), String> {
+    let n: usize = n.parse().map_err(|_| format!("bad limit: {n}"))?;
+    let start = Instant::now();
+
+    // Every column, in table order, with no pushed filters.
+    let scan = Scan::new(
+        Box::new(PaxFile::open(pax_path)?),
+        (0..schema.columns.len()).collect(),
+        Vec::new(),
+    );
+    let mut plan = Limit::new(Box::new(scan), n);
+
+    let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    println!("{}", names.join(" | "));
+
+    let mut rows = 0;
+    while let Some(chunk) = plan.next()? {
+        // Live rows: the selection's entries, or 0..active_count when there is none
+        // (same as HashAggregate's build).
+        let live: Vec<usize> = match &chunk.selection {
+            Some(sel) => sel.iter().map(|&r| r as usize).collect(),
+            None => (0..chunk.active_count).collect(),
+        };
+        if n <= 20 {
+            for row in live {
+                let cells: Vec<String> = chunk
+                    .columns
+                    .iter()
+                    .map(|c| match c.validity.is_valid(row) {
+                        true => c.data.format(row),
+                        false => "NULL".to_string(),
+                    })
+                    .collect();
+                println!("{}", cells.join(" | "));
+            }
+        }
+        rows += chunk.active_count;
+    }
+    println!("{rows} rows in {:.3}s", start.elapsed().as_secs_f64());
     Ok(())
 }
 

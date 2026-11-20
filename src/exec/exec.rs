@@ -754,7 +754,6 @@ pub struct HashAggregate {
     built: bool,                 // has the child been drained yet?
     emitted: usize,              // groups already returned
 }
-
 fn encode_key(chunk: &DataChunk, group_by: &[usize], row: usize, out: &mut Vec<u8>) {
     out.clear();
     for &c in group_by {
@@ -986,7 +985,6 @@ impl HashAggregate {
         }))
     }
 }
-
 impl Operator for HashAggregate {
     fn next(&mut self) -> Result<Option<DataChunk>, String> {
         if !self.built {
@@ -994,5 +992,43 @@ impl Operator for HashAggregate {
             self.built = true;
         }
         self.emit() // the next 2048 groups, or Ok(None)
+    }
+}
+
+pub struct Limit {
+    child_operator: Box<dyn Operator>,
+    limit: usize,
+    returned: usize,
+}
+impl Limit {
+    pub fn new(child_operator: Box<dyn Operator>, limit: usize) -> Self {
+        Limit {
+            child_operator,
+            limit,
+            returned: 0,
+        }
+    }
+}
+impl Operator for Limit {
+    fn next(&mut self) -> Result<Option<DataChunk>, String> {
+        if self.returned == self.limit {
+            return Ok(None);
+        }
+        let Some(mut chunk) = self.child_operator.next()? else {
+            return Ok(None);
+        };
+        let remaining = self.limit - self.returned;
+        if chunk.active_count <= remaining {
+            self.returned += chunk.active_count;
+            return Ok(Some(chunk));
+        }
+        //truncate
+        match &mut chunk.selection {
+            Some(sel) => sel.truncate(remaining),
+            None => chunk.selection = Some((0..remaining as u16).collect()),
+        }
+        chunk.active_count = remaining;
+        self.returned = self.limit;
+        return Ok(Some(chunk));
     }
 }
