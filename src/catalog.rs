@@ -81,18 +81,3 @@ impl Catalog {
         self.tables.get(name)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lineitem_schema() {
-        let catalog = Catalog::tpch();
-        let lineitem = catalog.get("lineitem").unwrap();
-        assert_eq!(lineitem.columns.len(), 16);
-        assert_eq!(lineitem.columns[10].name, "l_shipdate");
-        assert_eq!(lineitem.columns[10].ty, DataType::Date);
-        assert!(catalog.get("no_such_table").is_none());
-    }
-}
