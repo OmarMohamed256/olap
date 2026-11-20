@@ -7,7 +7,7 @@ use std::{
 
 pub const VECTOR_SIZE: usize = 2048;
 // Validity of a Vector: bit i = 1 means value i is present, 0 means NULL.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Bitmap {
     pub words: Vec<u64>, // one bit per row, 64 rows per word: 2048 rows → 32 words, 65,536 → 1024
 }
@@ -325,7 +325,7 @@ fn format_date(days: i32) -> String {
 }
 // One column's values plus validity. In execution it holds up to VECTOR_SIZE (2048) rows;
 // in storage, one Vector of num_rows rows is what a PAX column chunk encodes (see storage/pax.rs).
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Vector {
     pub data: VectorData, // values of one type
     pub validity: Bitmap, // one bit per value: which of those values are NULL
@@ -641,7 +641,54 @@ fn apply_range<T: PartialOrd + Copy>(
 // One output column of a Project. left and right are positions in the child's chunks,
 #[derive(Debug, Clone)]
 pub enum Expr {
-    Multiply { left: usize, right: usize },
+    Column(usize), // pass a child column through unchanged
+    Const(f64),
+    Add { left: Box<Expr>, right: Box<Expr> },
+    Subtract { left: Box<Expr>, right: Box<Expr> },
+    Multiply { left: Box<Expr>, right: Box<Expr> },
+}
+impl Expr {
+    pub fn eval(&self, chunk: &DataChunk) -> Result<Vector, String> {
+        match self {
+            Expr::Column(i) => {
+                let column = chunk
+                    .columns
+                    .get(*i)
+                    .ok_or_else(|| format!("project column {i} not in chunk"))?;
+                Ok(column.clone())
+            }
+            Expr::Const(c) => {
+                let n = chunk.columns[0].data.len();
+                Ok(Vector {
+                    data: VectorData::Float64(vec![*c; n]),
+                    validity: Bitmap::all_valid(n),
+                })
+            } // a Float64 Vector full of c
+            Expr::Add { left, right } => arith(left.eval(chunk)?, right.eval(chunk)?, |a, b| a + b),
+            Expr::Subtract { left, right } => {
+                arith(left.eval(chunk)?, right.eval(chunk)?, |a, b| a - b)
+            }
+            Expr::Multiply { left, right } => {
+                arith(left.eval(chunk)?, right.eval(chunk)?, |a, b| a * b)
+            }
+        }
+    }
+}
+fn arith(left: Vector, right: Vector, op: fn(f64, f64) -> f64) -> Result<Vector, String> {
+    match (&left.data, &right.data) {
+        (VectorData::Float64(l), VectorData::Float64(r)) => {
+            let new_col_data = l.iter().zip(r).map(|(&x, &y)| op(x, y)).collect();
+            Ok(Vector {
+                data: VectorData::Float64(new_col_data),
+                validity: Bitmap::and(&left.validity, &right.validity),
+            })
+        }
+        (a, b) => Err(format!(
+            "arithmetic needs Float64, got {:?} and {:?}",
+            a.data_type(),
+            b.data_type()
+        )),
+    }
 }
 pub struct Project {
     child_operator: Box<dyn Operator>,
@@ -663,32 +710,7 @@ impl Operator for Project {
         };
         let mut cols: Vec<Vector> = Vec::with_capacity(self.exprs.len());
         for expr in &self.exprs {
-            match expr {
-                Expr::Multiply { left, right } => {
-                    let column = |pos: usize| {
-                        data.columns
-                            .get(pos)
-                            .ok_or_else(|| format!("project column {pos} not in chunk"))
-                    };
-                    let (left, right) = (column(*left)?, column(*right)?);
-                    match (&left.data, &right.data) {
-                        (VectorData::Float64(l), VectorData::Float64(r)) => {
-                            let new_col_data = l.iter().zip(r).map(|(&x, &y)| x * y).collect();
-                            cols.push(Vector {
-                                data: VectorData::Float64(new_col_data),
-                                validity: Bitmap::and(&left.validity, &right.validity),
-                            });
-                        }
-                        (l, r) => {
-                            return Err(format!(
-                                "cannot multiply {:?} by {:?}",
-                                l.data_type(),
-                                r.data_type()
-                            ));
-                        }
-                    }
-                }
-            }
+            cols.push(expr.eval(&data)?);
         }
         data.columns = cols;
         Ok(Some(data))

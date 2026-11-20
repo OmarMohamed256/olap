@@ -15,8 +15,8 @@ use sqlparser::parser::Parser;
 
 use crate::catalog::{Catalog, TableSchema};
 use crate::exec::exec::{
-    Bitmap, ColumnRange, Expr, Filter, Operator, Project, Scalar, Scan, Sum, TableSource, Vector,
-    VectorData,
+    AggFunc, Bitmap, ColumnRange, Expr, Filter, HashAggregate, Operator, Project, Scalar, Scan,
+    Sum, TableSource, Vector, VectorData,
 };
 use crate::storage::csv::{CsvTable, load_csv};
 use crate::storage::pax::{self, PaxFile};
@@ -26,10 +26,15 @@ const DATA_DIR: &str = "data/sf0.1";
 // l_quantity, l_extendedprice, l_discount, l_shipdate
 const Q6_COLUMNS: [usize; 4] = [4, 5, 6, 10];
 
+// Scan position -> column: 0 l_quantity, 1 l_extendedprice, 2 l_discount, 3 l_tax,
+// 4 l_returnflag, 5 l_linestatus, 6 l_shipdate
+const Q1_COLUMNS: [usize; 7] = [4, 5, 6, 7, 8, 9, 10];
+
 // `olap`                  load, then the scan benchmarks, then Q6
 // `olap load`             CSV -> PAX, compare file sizes
 // `olap scans`            CSV vs PAX scan benchmarks
 // `olap q6 [runs]`        time TPC-H Q6 and print its answer
+// `olap q1`               run TPC-H Q1 once and print its 4 rows
 // `olap pushdown`         how many row groups a filter on l_orderkey skips
 // `olap pax 8,9 [runs]`   only scan those columns, so perf measures one workload
 //                         instead of the whole program (see docs/profiling.md)
@@ -49,6 +54,7 @@ fn main() {
         "load" => load(&csv_path, &pax_path, schema),
         "scans" => scan_benchmarks(&csv_path, &pax_path, schema),
         "q6" => q6_benchmark(&pax_path, args.get(2)),
+        "q1" => q1(&pax_path),
         "pushdown" => pushdown_demo(&pax_path),
         "pax" => match args.get(2) {
             Some(columns) => pax_only(&pax_path, schema.columns.len(), columns, args.get(3)),
@@ -179,7 +185,10 @@ fn q6_plan(pax_path: &str) -> Result<Sum, String> {
         },
     ];
     let filter = Filter::new(Box::new(scan), predicates);
-    let exprs = vec![Expr::Multiply { left: 1, right: 2 }];
+    let exprs = vec![Expr::Multiply {
+        left: Box::new(Expr::Column(1)),
+        right: Box::new(Expr::Column(2)),
+    }];
     let project = Project::new(Box::new(filter), exprs);
     Ok(Sum::new(Box::new(project)))
 }
@@ -196,6 +205,103 @@ fn q6_benchmark(pax_path: &str, runs: Option<&String>) -> Result<(), String> {
         q6_plan(pax_path).unwrap().next().unwrap().unwrap()
     });
     println!("Q6: {}", chunk.columns[0].data.format(0));
+    Ok(())
+}
+
+// TPC-H Q1 by hand: Scan -> Filter -> Project -> HashAggregate. Filter and Project use
+// positions in Q1_COLUMNS; HashAggregate uses positions in Project's output. ORDER BY is
+// left to the caller.
+fn q1_plan(pax_path: &str) -> Result<HashAggregate, String> {
+    let scan = Scan::new(
+        Box::new(PaxFile::open(pax_path)?),
+        Q1_COLUMNS.to_vec(),
+        Vec::new(),
+    );
+
+    // WHERE l_shipdate <= date '1998-12-01' - interval '90' day
+    // 1998-09-02 is day 10471 since 1970-01-01
+    let predicates = vec![ColumnRange {
+        column: 6,
+        low: Bound::Unbounded,
+        high: Bound::Included(Scalar::Date(10471)),
+    }];
+    let filter = Filter::new(Box::new(scan), predicates);
+
+    // Project's outputs:
+    // 0 l_returnflag, 1 l_linestatus, 2 l_quantity, 3 l_extendedprice, 4 l_discount,
+    // 5 disc_price = l_extendedprice * (1 - l_discount),
+    // 6 charge     = l_extendedprice * (1 - l_discount) * (1 + l_tax)
+    let extended_price_multiplied_by_one_minus_discount = Expr::Multiply {
+        left: Box::new(Expr::Column(1)),
+        right: Box::new(Expr::Subtract {
+            left: Box::new(Expr::Const(1.0)),
+            right: Box::new(Expr::Column(2)),
+        }),
+    };
+    let exprs: Vec<Expr> = vec![
+        Expr::Column(4),
+        Expr::Column(5),
+        Expr::Column(0),
+        Expr::Column(1),
+        Expr::Column(2),
+        extended_price_multiplied_by_one_minus_discount.clone(),
+        Expr::Multiply {
+            left: Box::new(extended_price_multiplied_by_one_minus_discount),
+            right: Box::new(Expr::Add {
+                left: Box::new(Expr::Const(1.0)),
+                right: Box::new(Expr::Column(3)),
+            }),
+        },
+    ];
+    let project = Project::new(Box::new(filter), exprs);
+
+    // GROUP BY l_returnflag, l_linestatus
+    let group_by: Vec<usize> = vec![0, 1];
+    // In Q1's SELECT order: sum_qty, sum_base_price, sum_disc_price, sum_charge,
+    // avg_qty, avg_price, avg_disc, count_order
+    let aggs: Vec<AggFunc> = vec![
+        AggFunc::Sum(2),
+        AggFunc::Sum(3),
+        AggFunc::Sum(5),
+        AggFunc::Sum(6),
+        AggFunc::Avg(2),
+        AggFunc::Avg(3),
+        AggFunc::Avg(4),
+        AggFunc::Count,
+    ];
+    Ok(HashAggregate::new(Box::new(project), group_by, aggs))
+}
+
+// Runs Q1 once and prints its rows in ORDER BY l_returnflag, l_linestatus.
+fn q1(pax_path: &str) -> Result<(), String> {
+    let start = Instant::now();
+    let mut plan = q1_plan(pax_path)?;
+    let mut lines = Vec::new();
+    while let Some(chunk) = plan.next()? {
+        // HashAggregate's chunks have no selection, so rows 0..active_count are all live.
+        for row in 0..chunk.active_count {
+            let cells: Vec<String> = chunk
+                .columns
+                .iter()
+                .map(|c| match c.validity.is_valid(row) {
+                    true => c.data.format(row),
+                    false => "NULL".to_string(),
+                })
+                .collect();
+            lines.push(cells.join(" | "));
+        }
+    }
+    // ORDER BY: both keys are one letter and start each line, so sorting the text sorts by them.
+    lines.sort();
+    let elapsed = start.elapsed();
+
+    println!(
+        "returnflag | linestatus | sum_qty | sum_base_price | sum_disc_price | sum_charge | avg_qty | avg_price | avg_disc | count_order"
+    );
+    for line in &lines {
+        println!("{line}");
+    }
+    println!("{} rows in {:.3}s", lines.len(), elapsed.as_secs_f64());
     Ok(())
 }
 
