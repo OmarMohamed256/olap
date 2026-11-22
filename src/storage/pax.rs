@@ -900,7 +900,6 @@ struct BitUnpacker<'a> {
     rows_left: usize,
     bytes: &'a [u8],
 }
-
 impl<'a> BitUnpacker<'a> {
     pub fn new(buffer: &mut &'a [u8], num_rows: usize, bit_width: u32) -> Result<Self, String> {
         if bit_width > 64 {
@@ -922,7 +921,6 @@ impl<'a> BitUnpacker<'a> {
         })
     }
 }
-
 impl Iterator for BitUnpacker<'_> {
     type Item = u64;
     fn next(&mut self) -> Option<Self::Item> {
@@ -1395,5 +1393,66 @@ impl TableSource for PaxFile {
 
         // If we made it through all ranges without returning false, it may match
         true
+    }
+
+    fn read_rows(&self, rg: usize, column: usize, rows: &[u16]) -> Result<Vector, String> {
+        let context = |e: String| format!("reading row group {rg} column {column}: {e}");
+
+        let rg_metadata = self
+            .footer
+            .row_groups_metadata
+            .get(rg)
+            .ok_or_else(|| context("row group out of range".to_string()))?;
+        let chunk_metadata = rg_metadata
+            .chunks_metadata
+            .get(column)
+            .ok_or_else(|| context("column out of range".to_string()))?;
+        let ty = self.footer.scheme.columns[column].ty;
+        if ty != DataType::Float64 {
+            return Ok(self.read_chunk(rg, column)?.take_rows(rows));
+        }
+        let mut chunk_buffer = vec![0u8; chunk_metadata.chunk_length as usize];
+        self.file
+            .read_exact_at(&mut chunk_buffer, chunk_metadata.offset)
+            .map_err(|e| context(e.to_string()))?;
+        let mut slice: &[u8] = &chunk_buffer;
+        let num_rows = rg_metadata.num_rows as usize;
+        let bitmap = if chunk_metadata.null_count > 0 {
+            let bitmap = Bitmap::decode(&mut slice, num_rows).map_err(context)?;
+            // The footer and the chunk must agree, as Vector::decode checks for read_chunk.
+            if bitmap.null_count(num_rows) != chunk_metadata.null_count as usize {
+                return Err(context(
+                    "chunk null count does not match the footer".to_string(),
+                ));
+            }
+            Some(bitmap)
+        } else {
+            None
+        };
+        if slice.len() != 8 * num_rows {
+            return Err(context("corrupted file".to_string()));
+        }
+
+        let mut data: Vec<f64> = Vec::with_capacity(rows.len());
+        for &r in rows {
+            let at = 8 * r as usize;
+            data.push(f64::from_le_bytes(slice[at..at + 8].try_into().unwrap()));
+        }
+        let validity = match bitmap {
+            Some(bm) => {
+                let mut out = Bitmap::all_valid(rows.len());
+                for (i, &r) in rows.iter().enumerate() {
+                    if !bm.is_valid(r as usize) {
+                        out.set_null(i);
+                    }
+                }
+                out
+            }
+            None => Bitmap::all_valid(rows.len()),
+        };
+        Ok(Vector {
+            data: VectorData::Float64(data),
+            validity,
+        })
     }
 }

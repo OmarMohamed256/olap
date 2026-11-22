@@ -331,14 +331,79 @@ pub struct Vector {
     pub validity: Bitmap, // one bit per value: which of those values are NULL
 }
 impl Vector {
-    // Copies rows start..start + count into a new Vector (see VectorData::take_range),
-    // values and bitmap. start must be a multiple of 64 (Scan takes at multiples of 2048).
     pub fn take_range(&mut self, start: usize, count: usize) -> Vector {
-        // Bitmap first: its asserts are cheap and give clear messages before any values are moved.
-        let validity = self.validity.slice(start, count);
         Vector {
             data: self.data.take_range(start, count),
-            validity,
+            validity: self.validity.slice(start, count),
+        }
+    }
+
+    pub fn take_rows(&self, rows: &[u16]) -> Vector {
+        let mut validity = Bitmap::all_valid(rows.len());
+        match &self.data {
+            VectorData::Float64(v) => {
+                let mut taken = Vec::with_capacity(rows.len());
+
+                for (out_idx, &r) in rows.iter().enumerate() {
+                    let row_idx = r as usize;
+                    taken.push(v[row_idx]);
+                    if !self.validity.is_valid(row_idx) {
+                        Bitmap::set_null(&mut validity, out_idx);
+                    }
+                }
+
+                Vector {
+                    data: VectorData::Float64(taken),
+                    validity,
+                }
+            }
+            VectorData::Date(v) => {
+                let mut taken = Vec::with_capacity(rows.len());
+
+                for (out_idx, &r) in rows.iter().enumerate() {
+                    let row_idx = r as usize;
+                    taken.push(v[row_idx]);
+                    if !self.validity.is_valid(row_idx) {
+                        Bitmap::set_null(&mut validity, out_idx);
+                    }
+                }
+
+                Vector {
+                    data: VectorData::Date(taken),
+                    validity,
+                }
+            }
+            VectorData::Int64(v) => {
+                let mut taken = Vec::with_capacity(rows.len());
+
+                for (out_idx, &r) in rows.iter().enumerate() {
+                    let row_idx = r as usize;
+                    taken.push(v[row_idx]);
+                    if !self.validity.is_valid(row_idx) {
+                        Bitmap::set_null(&mut validity, out_idx);
+                    }
+                }
+
+                Vector {
+                    data: VectorData::Int64(taken),
+                    validity,
+                }
+            }
+            VectorData::Varchar(v) => {
+                let mut taken = StringVector::new();
+                for (out_idx, &r) in rows.iter().enumerate() {
+                    let row_idx = r as usize;
+                    taken.push(v.get(r as usize));
+                    if !self.validity.is_valid(row_idx) {
+                        Bitmap::set_null(&mut validity, out_idx);
+                    }
+                }
+
+                Vector {
+                    data: VectorData::Varchar(taken),
+                    validity,
+                }
+            }
         }
     }
 }
@@ -364,6 +429,13 @@ pub trait TableSource {
     fn may_match(&self, _rg: usize, _pushed_filters: &[ColumnRange]) -> bool {
         true
     }
+    fn read_rows(&self, rg: usize, column: usize, rows: &[u16]) -> Result<Vector, String> {
+        Ok(self
+            .read_row_group(rg, &[column])?
+            .pop()
+            .unwrap()
+            .take_rows(rows))
+    }
 }
 pub struct Scan {
     source: Box<dyn TableSource>,
@@ -376,6 +448,11 @@ pub struct Scan {
     position: usize,      // row in the loaded group to hand out next
     current_rows: usize,  // how many rows the loaded group has
     skipped_groups: usize, // groups pushed_filters ruled out, never read
+
+    predicates: Vec<ColumnRange>, // row-level filter; column = Scan position (like Filter)
+    filter_positions: Vec<usize>, // which Scan positions the predicates read
+    local_predicates: Vec<ColumnRange>, // the same predicates, renumbered for filter_vecs
+    late_skipped: usize,          // groups where no row passed, so the rest was never read
 }
 impl Scan {
     pub fn new(
@@ -392,11 +469,34 @@ impl Scan {
             position: 0,
             current_rows: 0,
             skipped_groups: 0,
+            predicates: Vec::new(),
+            filter_positions: Vec::new(),
+            local_predicates: Vec::new(),
+            late_skipped: 0,
         }
     }
 
     pub fn skipped_groups(&self) -> usize {
         self.skipped_groups
+    }
+    pub fn late_skipped(&self) -> usize {
+        self.late_skipped
+    }
+    pub fn with_predicates(mut self, predicates: Vec<ColumnRange>) -> Self {
+        self.filter_positions = predicates.iter().map(|p| p.column).collect::<Vec<usize>>();
+        self.filter_positions.sort();
+        self.filter_positions.dedup();
+        for p in &predicates {
+            let mut local = p.clone();
+            local.column = self
+                .filter_positions
+                .iter()
+                .position(|&f| f == p.column)
+                .unwrap();
+            self.local_predicates.push(local);
+        }
+        self.predicates = predicates;
+        self
     }
 }
 // Scan(Table) : Dataflow
@@ -412,21 +512,60 @@ impl Operator for Scan {
             // holds, so the loop moves on instead of handing out the old group's rows again.
             let may_match = self.source.may_match(self.curret_rg, &self.pushed_filters);
             if may_match {
-                // FREE: assigning drops the previous group: its large Vecs (munmap), Varchar
-                // included, since each column is just two buffers now.
-                self.current = self.source.read_row_group(self.curret_rg, &self.columns)?;
-                self.current_rows = self.source.row_group_num_rows(self.curret_rg); // same group as the read
-                // Vectors that don't match the source's own row count are a source bug: say so here,
-                // not later as a confusing take_range panic.
-                debug_assert!(
-                    self.current
+                if self.predicates.is_empty() {
+                    // FREE: assigning drops the previous group: its large Vecs (munmap), Varchar
+                    // included, since each column is just two buffers now.
+                    self.current = self.source.read_row_group(self.curret_rg, &self.columns)?;
+                    self.current_rows = self.source.row_group_num_rows(self.curret_rg); // same group as the read
+                    // Vectors that don't match the source's own row count are a source bug: say so here,
+                    // not later as a confusing take_range panic.
+                    debug_assert!(
+                        self.current
+                            .iter()
+                            .all(|v| v.data.len() == self.current_rows),
+                        "row group {} returned Vectors that don't have {} rows",
+                        self.curret_rg,
+                        self.current_rows
+                    );
+                    self.position = 0; // a new group starts at its first row
+                } else {
+                    let rg = self.curret_rg;
+                    let table_cols: Vec<usize> = self
+                        .filter_positions
                         .iter()
-                        .all(|v| v.data.len() == self.current_rows),
-                    "row group {} returned Vectors that don't have {} rows",
-                    self.curret_rg,
-                    self.current_rows
-                );
-                self.position = 0; // a new group starts at its first row
+                        .map(|&p| self.columns[p])
+                        .collect();
+
+                    let filter_vecs = self.source.read_row_group(rg, &table_cols)?;
+                    debug_assert!(self.source.row_group_num_rows(rg) <= 65_536);
+
+                    let mut sel = None;
+                    apply_predicates(&filter_vecs, &self.local_predicates, &mut sel)?;
+                    let rows = sel.unwrap_or_default();
+                    if rows.is_empty() {
+                        self.late_skipped += 1;
+                        self.current.clear();
+                        self.current_rows = 0;
+                        self.position = 0;
+                    } else {
+                        let mut dense = Vec::with_capacity(self.columns.len());
+                        for p in 0..self.columns.len() {
+                            match self.filter_positions.iter().position(|&f| f == p) {
+                                Some(i) => dense.push(filter_vecs[i].take_rows(&rows)),
+                                None => {
+                                    dense.push(self.source.read_rows(
+                                        rg,
+                                        self.columns[p],
+                                        &rows,
+                                    )?);
+                                }
+                            }
+                        }
+                        self.current = dense;
+                        self.current_rows = rows.len();
+                        self.position = 0;
+                    }
+                }
             } else {
                 self.skipped_groups += 1;
             }
@@ -534,54 +673,10 @@ impl Filter {
 }
 impl Operator for Filter {
     fn next(&mut self) -> Result<Option<DataChunk>, String> {
-        // for first predicate produce a positional vector
         while let Some(mut data) = self.child_operator.next()? {
-            // No predicates: nothing to check, every row passes through.
-            let Some(first_predicate) = self.predicates.first() else {
-                return Ok(Some(data));
-            };
-            let first_column_to_match_on = &data.columns[first_predicate.column];
-            let bitmap = &first_column_to_match_on.validity;
-            match &first_column_to_match_on.data {
-                VectorData::Int64(v) => {
-                    let (low, high) = bounds_of(first_predicate, Scalar::as_i64)?;
-
-                    apply_range(v, bitmap, low, high, &mut data.selection);
-                }
-                VectorData::Date(v) => {
-                    let (low, high) = bounds_of(first_predicate, Scalar::as_date)?;
-
-                    apply_range(v, bitmap, low, high, &mut data.selection);
-                }
-                VectorData::Float64(v) => {
-                    let (low, high) = bounds_of(first_predicate, Scalar::as_f64)?;
-
-                    apply_range(v, bitmap, low, high, &mut data.selection);
-                }
-                VectorData::Varchar(v) => {}
-            }
-            // extract needed col values from column using selection vector
-            // and then apply the predicate
-
-            for predicate in &self.predicates[1..] {
-                let col = &data.columns[predicate.column];
-                match &col.data {
-                    VectorData::Int64(v) => {
-                        let (low, high) = bounds_of(predicate, Scalar::as_i64)?;
-                        apply_range(v, &col.validity, low, high, &mut data.selection);
-                    }
-                    VectorData::Date(v) => {
-                        let (low, high) = bounds_of(predicate, Scalar::as_date)?;
-                        apply_range(v, &col.validity, low, high, &mut data.selection);
-                    }
-                    VectorData::Float64(v) => {
-                        let (low, high) = bounds_of(predicate, Scalar::as_f64)?;
-                        apply_range(v, &col.validity, low, high, &mut data.selection);
-                    }
-                    _ => todo!(),
-                }
-            }
-
+            // The first predicate builds the selection, the rest narrow it. With no
+            // predicates the selection stays None and every row passes through.
+            apply_predicates(&data.columns, &self.predicates, &mut data.selection)?;
             if let Some(selection) = &data.selection {
                 data.active_count = selection.len();
             }
@@ -1031,4 +1126,30 @@ impl Operator for Limit {
         self.returned = self.limit;
         return Ok(Some(chunk));
     }
+}
+
+fn apply_predicates(
+    columns: &[Vector],
+    predicates: &[ColumnRange],
+    selection: &mut Option<Vec<u16>>,
+) -> Result<(), String> {
+    for predicate in predicates {
+        let col = &columns[predicate.column];
+        match &col.data {
+            VectorData::Int64(v) => {
+                let (low, high) = bounds_of(predicate, Scalar::as_i64)?;
+                apply_range(v, &col.validity, low, high, selection);
+            }
+            VectorData::Date(v) => {
+                let (low, high) = bounds_of(predicate, Scalar::as_date)?;
+                apply_range(v, &col.validity, low, high, selection);
+            }
+            VectorData::Float64(v) => {
+                let (low, high) = bounds_of(predicate, Scalar::as_f64)?;
+                apply_range(v, &col.validity, low, high, selection);
+            }
+            _ => todo!(),
+        }
+    }
+    Ok(())
 }

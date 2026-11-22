@@ -167,11 +167,6 @@ fn pushdown_demo(pax_path: &str) -> Result<(), String> {
 // Expr::Multiply are positions in Q6_COLUMNS, not table columns; Sum adds up Project's
 // only output column.
 fn q6_plan(pax_path: &str) -> Result<Sum, String> {
-    let scan = Scan::new(
-        Box::new(PaxFile::open(pax_path)?),
-        Q6_COLUMNS.to_vec(),
-        Vec::new(),
-    );
     let predicates = vec![
         ColumnRange {
             column: 0,
@@ -189,12 +184,18 @@ fn q6_plan(pax_path: &str) -> Result<Sum, String> {
             high: Bound::Excluded(Scalar::Date(9131)),
         },
     ];
-    let filter = Filter::new(Box::new(scan), predicates);
+    let scan = Scan::new(
+        Box::new(PaxFile::open(pax_path)?),
+        Q6_COLUMNS.to_vec(),
+        Vec::new(),
+    )
+    .with_predicates(predicates);
+
     let exprs = vec![Expr::Multiply {
         left: Box::new(Expr::Column(1)),
         right: Box::new(Expr::Column(2)),
     }];
-    let project = Project::new(Box::new(filter), exprs);
+    let project = Project::new(Box::new(scan), exprs);
     Ok(Sum::new(Box::new(project)))
 }
 
