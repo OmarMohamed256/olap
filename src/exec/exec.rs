@@ -1,4 +1,4 @@
-use crate::catalog::DataType;
+use crate::{catalog::DataType, exec::registry::Kernel};
 use std::{
     cmp::{Ordering, min},
     collections::HashMap,
@@ -789,14 +789,16 @@ impl Datum {
         }
     }
 }
-// One output column of a Project. left and right are positions in the child's chunks,
+
 #[derive(Debug, Clone)]
 pub enum Expr {
     Column(usize), // pass a child column through unchanged
     Literal(Scalar),
-    Add { left: Box<Expr>, right: Box<Expr> },
-    Subtract { left: Box<Expr>, right: Box<Expr> },
-    Multiply { left: Box<Expr>, right: Box<Expr> },
+    Call {
+        kernel: Kernel,
+        ret: DataType,
+        args: Vec<Expr>,
+    },
 }
 impl Expr {
     pub fn eval(&self, chunk: &DataChunk) -> Result<Datum, String> {
@@ -815,90 +817,21 @@ impl Expr {
                     len: n,
                 })
             }
-            Expr::Add { left, right } => arith(left.eval(chunk)?, right.eval(chunk)?, |a, b| a + b),
-            Expr::Subtract { left, right } => {
-                arith(left.eval(chunk)?, right.eval(chunk)?, |a, b| a - b)
-            }
-            Expr::Multiply { left, right } => {
-                arith(left.eval(chunk)?, right.eval(chunk)?, |a, b| a * b)
+            Expr::Call { kernel, args, .. } => {
+                let mut values = Vec::new();
+                for a in args {
+                    values.push(a.eval(chunk)?);
+                }
+                kernel(values)
             }
         }
     }
-}
-fn arith(left: Datum, right: Datum, op: fn(f64, f64) -> f64) -> Result<Datum, String> {
-    match (left, right) {
-        (
-            Datum::Flat(Vector {
-                data: VectorData::Float64(mut l),
-                validity: lv,
-            }),
-            Datum::Flat(Vector {
-                data: VectorData::Float64(r),
-                validity: rv,
-            }),
-        ) => {
-            for (x, &y) in l.iter_mut().zip(&r) {
-                *x = op(*x, y); // result overwrites the left input, in place
-            }
-            Ok(Datum::Flat(Vector {
-                data: VectorData::Float64(l),
-                validity: Bitmap::and(&lv, &rv),
-            }))
+    pub fn data_type(&self, input: &[DataType]) -> DataType {
+        match self {
+            Expr::Literal(v) => v.data_type(),
+            Expr::Column(i) => input[*i],
+            Expr::Call { ret, .. } => *ret,
         }
-        (
-            Datum::Flat(Vector {
-                data: VectorData::Float64(mut l),
-                validity: lv,
-            }),
-            Datum::Constant {
-                value: Scalar::F64(r_val),
-                len: _,
-            },
-        ) => {
-            for x in &mut l {
-                *x = op(*x, r_val);
-            }
-            Ok(Datum::Flat(Vector {
-                data: VectorData::Float64(l),
-                validity: lv,
-            }))
-        }
-        (
-            Datum::Constant {
-                value: Scalar::F64(l_val),
-                len: _,
-            },
-            Datum::Flat(Vector {
-                data: VectorData::Float64(mut r),
-                validity: rv,
-            }),
-        ) => {
-            for x in &mut r {
-                *x = op(l_val, *x);
-            }
-            Ok(Datum::Flat(Vector {
-                data: VectorData::Float64(r),
-                validity: rv,
-            }))
-        }
-        (
-            Datum::Constant {
-                value: Scalar::F64(l_val),
-                len: len,
-            },
-            Datum::Constant {
-                value: Scalar::F64(r_val),
-                len: _,
-            },
-        ) => Ok(Datum::Constant {
-            value: Scalar::F64(op(l_val, r_val)),
-            len,
-        }),
-        (a, b) => Err(format!(
-            "arithmetic needs (Float64, Float64), got ({:?}, {:?})",
-            a.data_type(),
-            b.data_type()
-        )),
     }
 }
 pub struct Project {

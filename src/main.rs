@@ -13,11 +13,12 @@ use sqlparser::ast::{LimitClause, SelectItem, SetExpr, Statement, TableFactor};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
-use crate::catalog::{Catalog, TableSchema};
+use crate::catalog::{Catalog, DataType, TableSchema};
 use crate::exec::exec::{
     AggFunc, Bitmap, ColumnRange, Expr, Filter, HashAggregate, Limit, Operator, Project, Scalar,
     Scan, Sum, TableSource, Vector, VectorData,
 };
+use crate::exec::registry::Registry;
 use crate::storage::csv::{CsvTable, load_csv};
 use crate::storage::pax::{self, PaxFile};
 
@@ -42,6 +43,7 @@ const Q1_COLUMNS: [usize; 7] = [4, 5, 6, 7, 8, 9, 10];
 // Everything except `olap` and `olap load` needs the PAX file to exist already.
 fn main() {
     let catalog = Catalog::tpch();
+    let registry = Registry::new();
     let schema = catalog.get("lineitem").unwrap();
     let csv_path = format!("{DATA_DIR}/lineitem.csv");
     let pax_path = format!("{DATA_DIR}/lineitem.pax");
@@ -51,11 +53,11 @@ fn main() {
     let result = match command {
         "all" => load(&csv_path, &pax_path, schema)
             .and_then(|_| scan_benchmarks(&csv_path, &pax_path, schema))
-            .and_then(|_| q6_benchmark(&pax_path, None)),
+            .and_then(|_| q6_benchmark(&pax_path, None, schema, &registry)),
         "load" => load(&csv_path, &pax_path, schema),
         "scans" => scan_benchmarks(&csv_path, &pax_path, schema),
-        "q6" => q6_benchmark(&pax_path, args.get(2)),
-        "q1" => q1(&pax_path),
+        "q6" => q6_benchmark(&pax_path, args.get(2), schema, &registry),
+        "q1" => q1(&pax_path, schema, &registry),
         "limit" => match args.get(2) {
             Some(n) => limit_demo(&pax_path, schema, n),
             None => Err("usage: olap limit <n>".to_string()),
@@ -164,9 +166,9 @@ fn pushdown_demo(pax_path: &str) -> Result<(), String> {
 }
 
 // TPC-H Q6 by hand: Scan -> Filter -> Project -> Sum. The numbers in `column` and
-// Expr::Multiply are positions in Q6_COLUMNS, not table columns; Sum adds up Project's
+// Expr::Column are positions in Q6_COLUMNS, not table columns; Sum adds up Project's
 // only output column.
-fn q6_plan(pax_path: &str) -> Result<Sum, String> {
+fn q6_plan(pax_path: &str, schema: &TableSchema, registry: &Registry) -> Result<Sum, String> {
     let predicates = vec![
         ColumnRange {
             column: 0,
@@ -191,24 +193,32 @@ fn q6_plan(pax_path: &str) -> Result<Sum, String> {
     )
     .with_predicates(predicates);
 
-    let exprs = vec![Expr::Multiply {
-        left: Box::new(Expr::Column(1)),
-        right: Box::new(Expr::Column(2)),
-    }];
+    // Types of Project's input columns, in Q6_COLUMNS order, for registry.call.
+    let types: Vec<DataType> = Q6_COLUMNS.iter().map(|&c| schema.columns[c].ty).collect();
+    let exprs = vec![registry.call("multiply", vec![Expr::Column(1), Expr::Column(2)], &types)?];
     let project = Project::new(Box::new(scan), exprs);
     Ok(Sum::new(Box::new(project)))
 }
 
 // Times the whole Q6 plan `runs` times (default 20) and prints its answer. Like the PAX scan
 // benchmarks, each run includes opening the file.
-fn q6_benchmark(pax_path: &str, runs: Option<&String>) -> Result<(), String> {
+fn q6_benchmark(
+    pax_path: &str,
+    runs: Option<&String>,
+    schema: &TableSchema,
+    registry: &Registry,
+) -> Result<(), String> {
     let runs = parse_runs(runs)?;
     let file = PaxFile::open(pax_path)?;
     let rows = total_rows(&file);
     let bytes = file.columns_bytes(&Q6_COLUMNS);
 
     let chunk = bench::measure("q6", runs, rows, bytes, || {
-        q6_plan(pax_path).unwrap().next().unwrap().unwrap()
+        q6_plan(pax_path, schema, registry)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
     });
     println!("Q6: {}", chunk.columns[0].data.format(0));
     Ok(())
@@ -217,7 +227,11 @@ fn q6_benchmark(pax_path: &str, runs: Option<&String>) -> Result<(), String> {
 // TPC-H Q1 by hand: Scan -> Filter -> Project -> HashAggregate. Filter and Project use
 // positions in Q1_COLUMNS; HashAggregate uses positions in Project's output. ORDER BY is
 // left to the caller.
-fn q1_plan(pax_path: &str) -> Result<HashAggregate, String> {
+fn q1_plan(
+    pax_path: &str,
+    schema: &TableSchema,
+    registry: &Registry,
+) -> Result<HashAggregate, String> {
     let scan = Scan::new(
         Box::new(PaxFile::open(pax_path)?),
         Q1_COLUMNS.to_vec(),
@@ -233,31 +247,37 @@ fn q1_plan(pax_path: &str) -> Result<HashAggregate, String> {
     }];
     let filter = Filter::new(Box::new(scan), predicates);
 
+    // Types of Project's input columns, in Q1_COLUMNS order, for registry.call.
+    let types: Vec<DataType> = Q1_COLUMNS.iter().map(|&c| schema.columns[c].ty).collect();
+
     // Project's outputs:
     // 0 l_returnflag, 1 l_linestatus, 2 l_quantity, 3 l_extendedprice, 4 l_discount,
     // 5 disc_price = l_extendedprice * (1 - l_discount),
     // 6 charge     = l_extendedprice * (1 - l_discount) * (1 + l_tax)
-    let extended_price_multiplied_by_one_minus_discount = Expr::Multiply {
-        left: Box::new(Expr::Column(1)),
-        right: Box::new(Expr::Subtract {
-            left: Box::new(Expr::Literal(Scalar::F64(1.0))),
-            right: Box::new(Expr::Column(2)),
-        }),
-    };
+    let one_minus_discount = registry.call(
+        "subtract",
+        vec![Expr::Literal(Scalar::F64(1.0)), Expr::Column(2)],
+        &types,
+    )?;
+    let disc_price = registry.call(
+        "multiply",
+        vec![Expr::Column(1), one_minus_discount],
+        &types,
+    )?;
+    let one_plus_tax = registry.call(
+        "add",
+        vec![Expr::Literal(Scalar::F64(1.0)), Expr::Column(3)],
+        &types,
+    )?;
+    let charge = registry.call("multiply", vec![disc_price.clone(), one_plus_tax], &types)?;
     let exprs: Vec<Expr> = vec![
         Expr::Column(4),
         Expr::Column(5),
         Expr::Column(0),
         Expr::Column(1),
         Expr::Column(2),
-        extended_price_multiplied_by_one_minus_discount.clone(),
-        Expr::Multiply {
-            left: Box::new(extended_price_multiplied_by_one_minus_discount),
-            right: Box::new(Expr::Add {
-                left: Box::new(Expr::Literal(Scalar::F64(1.0))),
-                right: Box::new(Expr::Column(3)),
-            }),
-        },
+        disc_price,
+        charge,
     ];
     let project = Project::new(Box::new(filter), exprs);
 
@@ -279,9 +299,9 @@ fn q1_plan(pax_path: &str) -> Result<HashAggregate, String> {
 }
 
 // Runs Q1 once and prints its rows in ORDER BY l_returnflag, l_linestatus.
-fn q1(pax_path: &str) -> Result<(), String> {
+fn q1(pax_path: &str, schema: &TableSchema, registry: &Registry) -> Result<(), String> {
     let start = Instant::now();
-    let mut plan = q1_plan(pax_path)?;
+    let mut plan = q1_plan(pax_path, schema, registry)?;
     let mut lines = Vec::new();
     while let Some(chunk) = plan.next()? {
         // HashAggregate's chunks have no selection, so rows 0..active_count are all live.
