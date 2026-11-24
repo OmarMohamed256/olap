@@ -135,6 +135,15 @@ impl Scalar {
             _ => None,
         }
     }
+    // The catalog type of this value, like VectorData::data_type for a whole column.
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Scalar::I64(_) => DataType::Int64,
+            Scalar::F64(_) => DataType::Float64,
+            Scalar::Date(_) => DataType::Date,
+            Scalar::String(_) => DataType::Varchar,
+        }
+    }
     // None when the two can't be ordered: different types, or a NaN.
     pub fn compare(&self, other: &Scalar) -> Option<Ordering> {
         match (self, other) {
@@ -733,32 +742,79 @@ fn apply_range<T: PartialOrd + Copy>(
     }
 }
 
+pub enum Datum {
+    Flat(Vector),
+    Constant { value: Scalar, len: usize },
+}
+impl Datum {
+    pub fn len(&self) -> usize {
+        match self {
+            Datum::Constant { len, .. } => *len,
+            Datum::Flat(v) => v.data.len(),
+        }
+    }
+    pub fn data_type(&self) -> DataType {
+        match self {
+            Datum::Flat(v) => v.data.data_type(),
+            Datum::Constant { value, .. } => value.data_type(),
+        }
+    }
+    pub fn flatten(self) -> Vector {
+        match self {
+            Datum::Constant { value, len } => match value {
+                Scalar::Date(v) => Vector {
+                    data: VectorData::Date(vec![v; len]),
+                    validity: Bitmap::all_valid(len),
+                },
+                Scalar::F64(v) => Vector {
+                    data: VectorData::Float64(vec![v; len]),
+                    validity: Bitmap::all_valid(len),
+                },
+                Scalar::I64(v) => Vector {
+                    data: VectorData::Int64(vec![v; len]),
+                    validity: Bitmap::all_valid(len),
+                },
+                Scalar::String(v) => {
+                    let mut strings = StringVector::new(); // offsets = [0], data = ""
+                    for _ in 0..len {
+                        strings.push(&v); // data grows by v, offsets gets the new end
+                    }
+                    Vector {
+                        data: VectorData::Varchar(strings),
+                        validity: Bitmap::all_valid(len),
+                    }
+                }
+            },
+            Datum::Flat(v) => v,
+        }
+    }
+}
 // One output column of a Project. left and right are positions in the child's chunks,
 #[derive(Debug, Clone)]
 pub enum Expr {
     Column(usize), // pass a child column through unchanged
-    Const(f64),
+    Literal(Scalar),
     Add { left: Box<Expr>, right: Box<Expr> },
     Subtract { left: Box<Expr>, right: Box<Expr> },
     Multiply { left: Box<Expr>, right: Box<Expr> },
 }
 impl Expr {
-    pub fn eval(&self, chunk: &DataChunk) -> Result<Vector, String> {
+    pub fn eval(&self, chunk: &DataChunk) -> Result<Datum, String> {
         match self {
             Expr::Column(i) => {
                 let column = chunk
                     .columns
                     .get(*i)
                     .ok_or_else(|| format!("project column {i} not in chunk"))?;
-                Ok(column.clone())
+                Ok(Datum::Flat(column.clone()))
             }
-            Expr::Const(c) => {
+            Expr::Literal(c) => {
                 let n = chunk.columns[0].data.len();
-                Ok(Vector {
-                    data: VectorData::Float64(vec![*c; n]),
-                    validity: Bitmap::all_valid(n),
+                Ok(Datum::Constant {
+                    value: c.clone(),
+                    len: n,
                 })
-            } // a Float64 Vector full of c
+            }
             Expr::Add { left, right } => arith(left.eval(chunk)?, right.eval(chunk)?, |a, b| a + b),
             Expr::Subtract { left, right } => {
                 arith(left.eval(chunk)?, right.eval(chunk)?, |a, b| a - b)
@@ -769,17 +825,77 @@ impl Expr {
         }
     }
 }
-fn arith(left: Vector, right: Vector, op: fn(f64, f64) -> f64) -> Result<Vector, String> {
-    match (&left.data, &right.data) {
-        (VectorData::Float64(l), VectorData::Float64(r)) => {
-            let new_col_data = l.iter().zip(r).map(|(&x, &y)| op(x, y)).collect();
-            Ok(Vector {
-                data: VectorData::Float64(new_col_data),
-                validity: Bitmap::and(&left.validity, &right.validity),
-            })
+fn arith(left: Datum, right: Datum, op: fn(f64, f64) -> f64) -> Result<Datum, String> {
+    match (left, right) {
+        (
+            Datum::Flat(Vector {
+                data: VectorData::Float64(mut l),
+                validity: lv,
+            }),
+            Datum::Flat(Vector {
+                data: VectorData::Float64(r),
+                validity: rv,
+            }),
+        ) => {
+            for (x, &y) in l.iter_mut().zip(&r) {
+                *x = op(*x, y); // result overwrites the left input, in place
+            }
+            Ok(Datum::Flat(Vector {
+                data: VectorData::Float64(l),
+                validity: Bitmap::and(&lv, &rv),
+            }))
         }
+        (
+            Datum::Flat(Vector {
+                data: VectorData::Float64(mut l),
+                validity: lv,
+            }),
+            Datum::Constant {
+                value: Scalar::F64(r_val),
+                len: _,
+            },
+        ) => {
+            for x in &mut l {
+                *x = op(*x, r_val);
+            }
+            Ok(Datum::Flat(Vector {
+                data: VectorData::Float64(l),
+                validity: lv,
+            }))
+        }
+        (
+            Datum::Constant {
+                value: Scalar::F64(l_val),
+                len: _,
+            },
+            Datum::Flat(Vector {
+                data: VectorData::Float64(mut r),
+                validity: rv,
+            }),
+        ) => {
+            for x in &mut r {
+                *x = op(l_val, *x);
+            }
+            Ok(Datum::Flat(Vector {
+                data: VectorData::Float64(r),
+                validity: rv,
+            }))
+        }
+        (
+            Datum::Constant {
+                value: Scalar::F64(l_val),
+                len: len,
+            },
+            Datum::Constant {
+                value: Scalar::F64(r_val),
+                len: _,
+            },
+        ) => Ok(Datum::Constant {
+            value: Scalar::F64(op(l_val, r_val)),
+            len,
+        }),
         (a, b) => Err(format!(
-            "arithmetic needs Float64, got {:?} and {:?}",
+            "arithmetic needs (Float64, Float64), got ({:?}, {:?})",
             a.data_type(),
             b.data_type()
         )),
@@ -805,7 +921,7 @@ impl Operator for Project {
         };
         let mut cols: Vec<Vector> = Vec::with_capacity(self.exprs.len());
         for expr in &self.exprs {
-            cols.push(expr.eval(&data)?);
+            cols.push(expr.eval(&data)?.flatten());
         }
         data.columns = cols;
         Ok(Some(data))

@@ -240,7 +240,7 @@ fn q1_plan(pax_path: &str) -> Result<HashAggregate, String> {
     let extended_price_multiplied_by_one_minus_discount = Expr::Multiply {
         left: Box::new(Expr::Column(1)),
         right: Box::new(Expr::Subtract {
-            left: Box::new(Expr::Const(1.0)),
+            left: Box::new(Expr::Literal(Scalar::F64(1.0))),
             right: Box::new(Expr::Column(2)),
         }),
     };
@@ -254,7 +254,7 @@ fn q1_plan(pax_path: &str) -> Result<HashAggregate, String> {
         Expr::Multiply {
             left: Box::new(extended_price_multiplied_by_one_minus_discount),
             right: Box::new(Expr::Add {
-                left: Box::new(Expr::Const(1.0)),
+                left: Box::new(Expr::Literal(Scalar::F64(1.0))),
                 right: Box::new(Expr::Column(3)),
             }),
         },
