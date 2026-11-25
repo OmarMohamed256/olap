@@ -67,11 +67,29 @@ impl Registry {
             DataType::Float64,
             divide,
         );
+        r.register_comparisons::<i64>(DataType::Int64);
+        r.register_comparisons::<f64>(DataType::Float64);
+        r.register_comparisons::<i32>(DataType::Date);
+        r.register(
+            "subtract",
+            vec![DataType::Date, DataType::Int64],
+            DataType::Date,
+            subtract_days,
+        );
         r
     }
     fn register(&mut self, name: &'static str, args: Vec<DataType>, ret: DataType, kernel: Kernel) {
         let s = Signature { args, kernel, ret };
         self.functions.entry(name).or_default().push(s);
+    }
+    // eq, ne, lt, le, gt, ge for one type. T and ty must name the same type.
+    fn register_comparisons<T: Native>(&mut self, ty: DataType) {
+        self.register("eq", vec![ty, ty], DataType::Boolean, eq::<T>);
+        self.register("ne", vec![ty, ty], DataType::Boolean, ne::<T>);
+        self.register("lt", vec![ty, ty], DataType::Boolean, lt::<T>);
+        self.register("le", vec![ty, ty], DataType::Boolean, le::<T>);
+        self.register("gt", vec![ty, ty], DataType::Boolean, gt::<T>);
+        self.register("ge", vec![ty, ty], DataType::Boolean, ge::<T>);
     }
     pub fn call(&self, name: &str, args: Vec<Expr>, input: &[DataType]) -> Result<Expr, String> {
         let mut types = Vec::with_capacity(args.len());
@@ -153,7 +171,7 @@ pub fn binary_f64(left: Datum, right: Datum, op: fn(f64, f64) -> f64) -> Result<
         (
             Datum::Constant {
                 value: Scalar::F64(l_val),
-                len: len,
+                len,
             },
             Datum::Constant {
                 value: Scalar::F64(r_val),
@@ -169,4 +187,199 @@ pub fn binary_f64(left: Datum, right: Datum, op: fn(f64, f64) -> f64) -> Result<
             b.data_type()
         )),
     }
+}
+
+// A fixed-width type a column can hold: i64 (Int64), f64 (Float64), i32 (Date), bool (Boolean).
+pub trait Native: Copy + PartialOrd {
+    fn values(data: &VectorData) -> Option<&[Self]>; // the column's values, if it holds this type
+    fn scalar(value: &Scalar) -> Option<Self>; // one value, if it is this type
+    fn into_data(values: Vec<Self>) -> VectorData;
+    fn into_scalar(value: Self) -> Scalar;
+}
+impl Native for i64 {
+    fn values(data: &VectorData) -> Option<&[i64]> {
+        match data {
+            VectorData::Int64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn scalar(value: &Scalar) -> Option<i64> {
+        value.as_i64()
+    }
+
+    fn into_data(values: Vec<Self>) -> VectorData {
+        VectorData::Int64(values)
+    }
+
+    fn into_scalar(value: Self) -> Scalar {
+        Scalar::I64(value)
+    }
+}
+impl Native for i32 {
+    fn values(data: &VectorData) -> Option<&[i32]> {
+        match data {
+            VectorData::Date(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn scalar(value: &Scalar) -> Option<i32> {
+        value.as_date()
+    }
+    fn into_data(values: Vec<Self>) -> VectorData {
+        VectorData::Date(values)
+    }
+
+    fn into_scalar(value: Self) -> Scalar {
+        Scalar::Date(value)
+    }
+}
+impl Native for f64 {
+    fn values(data: &VectorData) -> Option<&[f64]> {
+        match data {
+            VectorData::Float64(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn scalar(value: &Scalar) -> Option<f64> {
+        value.as_f64()
+    }
+    fn into_data(values: Vec<Self>) -> VectorData {
+        VectorData::Float64(values)
+    }
+
+    fn into_scalar(value: Self) -> Scalar {
+        Scalar::F64(value)
+    }
+}
+impl Native for bool {
+    fn values(data: &VectorData) -> Option<&[bool]> {
+        match data {
+            VectorData::Boolean(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn scalar(value: &Scalar) -> Option<bool> {
+        match value {
+            Scalar::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+    fn into_data(values: Vec<Self>) -> VectorData {
+        VectorData::Boolean(values)
+    }
+
+    fn into_scalar(value: Self) -> Scalar {
+        Scalar::Bool(value)
+    }
+}
+fn binary<L: Native, R: Native, O: Native>(
+    left: Datum,
+    right: Datum,
+    op: fn(L, R) -> O,
+) -> Result<Datum, String> {
+    match (left, right) {
+        (Datum::Flat(l), Datum::Flat(r)) => {
+            let l_val = L::values(&l.data)
+                .ok_or_else(|| "binary: left column has the wrong type".to_string())?;
+            let r_val = R::values(&r.data)
+                .ok_or_else(|| "binary: right column has the wrong type".to_string())?;
+            let out: Vec<O> = l_val.iter().zip(r_val).map(|(&a, &b)| op(a, b)).collect();
+
+            Ok(Datum::Flat(Vector {
+                data: O::into_data(out),
+                validity: Bitmap::and(&l.validity, &r.validity),
+            }))
+        }
+        (Datum::Flat(l), Datum::Constant { value: r, .. }) => {
+            let l_val = L::values(&l.data)
+                .ok_or_else(|| "binary: left column has the wrong type".to_string())?;
+            let r_val = R::scalar(&r)
+                .ok_or_else(|| "binary: right value has the wrong type".to_string())?;
+            // out is built before l.validity moves below, so the borrow of l.data has ended
+            let out: Vec<O> = l_val.iter().map(|&a| op(a, r_val)).collect();
+            Ok(Datum::Flat(Vector {
+                data: O::into_data(out),
+                validity: l.validity,
+            }))
+        }
+        (Datum::Constant { value: l, .. }, Datum::Flat(r)) => {
+            let l_val =
+                L::scalar(&l).ok_or_else(|| "binary: left value has the wrong type".to_string())?;
+            let r_val = R::values(&r.data)
+                .ok_or_else(|| "binary: right column has the wrong type".to_string())?;
+            let out: Vec<O> = r_val.iter().map(|&b| op(l_val, b)).collect();
+            Ok(Datum::Flat(Vector {
+                data: O::into_data(out),
+                validity: r.validity,
+            }))
+        }
+        (Datum::Constant { value: l, len }, Datum::Constant { value: r, .. }) => {
+            let l_val =
+                L::scalar(&l).ok_or_else(|| "binary: left value has the wrong type".to_string())?;
+            let r_val = R::scalar(&r)
+                .ok_or_else(|| "binary: right value has the wrong type".to_string())?;
+
+            let out: O = op(l_val, r_val);
+            Ok(Datum::Constant {
+                value: O::into_scalar(out),
+                len,
+            })
+        }
+    }
+}
+
+// Comparisons on f64 use IEEE rules: any comparison with NaN is false, except ne.
+pub fn lt<T: Native>(args: Vec<Datum>) -> Result<Datum, String> {
+    let mut it = args.into_iter();
+    let left = it.next().unwrap();
+    let right = it.next().unwrap();
+    binary::<T, T, bool>(left, right, |a, b| a < b)
+}
+
+pub fn eq<T: Native>(args: Vec<Datum>) -> Result<Datum, String> {
+    let mut it = args.into_iter();
+    let left = it.next().unwrap();
+    let right = it.next().unwrap();
+    binary::<T, T, bool>(left, right, |a, b| a == b)
+}
+
+pub fn ne<T: Native>(args: Vec<Datum>) -> Result<Datum, String> {
+    let mut it = args.into_iter();
+    let left = it.next().unwrap();
+    let right = it.next().unwrap();
+    binary::<T, T, bool>(left, right, |a, b| a != b)
+}
+
+pub fn le<T: Native>(args: Vec<Datum>) -> Result<Datum, String> {
+    let mut it = args.into_iter();
+    let left = it.next().unwrap();
+    let right = it.next().unwrap();
+    binary::<T, T, bool>(left, right, |a, b| a <= b)
+}
+
+pub fn gt<T: Native>(args: Vec<Datum>) -> Result<Datum, String> {
+    let mut it = args.into_iter();
+    let left = it.next().unwrap();
+    let right = it.next().unwrap();
+    binary::<T, T, bool>(left, right, |a, b| a > b)
+}
+
+pub fn ge<T: Native>(args: Vec<Datum>) -> Result<Datum, String> {
+    let mut it = args.into_iter();
+    let left = it.next().unwrap();
+    let right = it.next().unwrap();
+    binary::<T, T, bool>(left, right, |a, b| a >= b)
+}
+
+// date - integer: subtracts days, as PostgreSQL's date - integer does.
+// n as i32 wraps if n doesn't fit in an i32 (about ±5.8 million years of days).
+pub fn subtract_days(args: Vec<Datum>) -> Result<Datum, String> {
+    let mut it = args.into_iter();
+    let left = it.next().unwrap();
+    let right = it.next().unwrap();
+    binary::<i32, i64, i32>(left, right, |d, n| d - n as i32)
 }

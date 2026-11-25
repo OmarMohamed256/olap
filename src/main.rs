@@ -19,7 +19,7 @@ use crate::exec::exec::{
     Scan, Sum, TableSource, Vector, VectorData,
 };
 use crate::exec::registry::Registry;
-use crate::storage::csv::{CsvTable, load_csv};
+use crate::storage::csv::{CsvTable, load_csv, parse_date};
 use crate::storage::pax::{self, PaxFile};
 
 const DATA_DIR: &str = "data/sf0.1";
@@ -238,17 +238,20 @@ fn q1_plan(
         Vec::new(),
     );
 
-    // WHERE l_shipdate <= date '1998-12-01' - interval '90' day
-    // 1998-09-02 is day 10471 since 1970-01-01
-    let predicates = vec![ColumnRange {
-        column: 6,
-        low: Bound::Unbounded,
-        high: Bound::Included(Scalar::Date(10471)),
-    }];
-    let filter = Filter::new(Box::new(scan), predicates);
-
     // Types of Project's input columns, in Q1_COLUMNS order, for registry.call.
     let types: Vec<DataType> = Q1_COLUMNS.iter().map(|&c| schema.columns[c].ty).collect();
+
+    // WHERE l_shipdate <= date '1998-12-01' - interval '90' day
+    let bound = registry.call(
+        "subtract",
+        vec![
+            Expr::Literal(Scalar::Date(parse_date("1998-12-01"))),
+            Expr::Literal(Scalar::I64(90)),
+        ],
+        &types,
+    )?;
+    let predicate = registry.call("le", vec![Expr::Column(6), bound], &types)?;
+    let filter = Filter::new(Box::new(scan), predicate);
 
     // Project's outputs:
     // 0 l_returnflag, 1 l_linestatus, 2 l_quantity, 3 l_extendedprice, 4 l_discount,

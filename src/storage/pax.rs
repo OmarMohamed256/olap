@@ -121,6 +121,7 @@ impl Scalar {
                 buffer.extend_from_slice(&(v.len() as u32).to_le_bytes());
                 buffer.extend_from_slice(v.as_bytes());
             }
+            Scalar::Bool(_) => unreachable!("PAX does not store Boolean columns"),
         }
     }
 
@@ -151,6 +152,7 @@ impl Scalar {
                     .to_string();
                 Ok(Scalar::String(value))
             }
+            DataType::Boolean => Err("PAX does not store Boolean columns".to_string()),
         }
     }
 
@@ -628,6 +630,7 @@ impl VectorData {
                     pack(codes.iter().map(|&x| x as u64), bit_width, buffer);
                 }
             }
+            VectorData::Boolean(_) => unreachable!("PAX does not store Boolean columns"),
         }
     }
     pub fn decode(buffer: &mut &[u8], ty: DataType, num_rows: usize) -> Result<Self, String> {
@@ -863,6 +866,7 @@ impl VectorData {
                     tag => Err(format!("Corrupted data: unknown encoding tag {tag}")),
                 }
             }
+            DataType::Boolean => Err("PAX does not store Boolean columns".to_string()),
         }
     }
 }
@@ -1076,6 +1080,7 @@ impl Vector {
                     max: Scalar::String(max.to_string()),
                 }
             }
+            VectorData::Boolean(_) => unreachable!("PAX does not store Boolean columns"),
         }
     }
 

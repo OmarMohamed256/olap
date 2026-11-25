@@ -10,6 +10,7 @@ fn push_field(column: &mut VectorData, field: &str) {
         VectorData::Float64(v) => v.push(field.parse().unwrap()),
         VectorData::Date(v) => v.push(parse_date(field)),
         VectorData::Varchar(v) => v.push(field),
+        VectorData::Boolean(_) => unreachable!("CSV tables have no Boolean columns"),
     }
 }
 
@@ -46,7 +47,7 @@ pub fn load_csv(path: &str, schema: &TableSchema) -> Vec<VectorData> {
 
 /// "1996-03-13" -> 9568 (days since 1970-01-01). From Howard Hinnant's
 /// "chrono-Compatible Low-Level Date Algorithms".
-fn parse_date(s: &str) -> i32 {
+pub fn parse_date(s: &str) -> i32 {
     let y: i32 = s[0..4].parse().unwrap();
     let m: i32 = s[5..7].parse().unwrap();
     let d: i32 = s[8..10].parse().unwrap();

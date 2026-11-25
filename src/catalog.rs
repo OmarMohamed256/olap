@@ -6,6 +6,7 @@ pub enum DataType {
     Float64 = 2,
     Date = 3, // stored as i32 days since 1970-01-01
     Varchar = 4,
+    Boolean = 5,
 }
 
 #[derive(Debug, Clone, PartialEq)]

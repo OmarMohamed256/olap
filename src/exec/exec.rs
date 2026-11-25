@@ -114,22 +114,23 @@ pub enum Scalar {
     F64(f64),
     Date(i32), // days since 1970-01-01, same as catalog::DataType::Date
     String(String),
+    Bool(bool),
 }
 
 impl Scalar {
-    fn as_i64(&self) -> Option<i64> {
+    pub fn as_i64(&self) -> Option<i64> {
         match self {
             Scalar::I64(v) => Some(*v),
             _ => None,
         }
     }
-    fn as_f64(&self) -> Option<f64> {
+    pub fn as_f64(&self) -> Option<f64> {
         match self {
             Scalar::F64(v) => Some(*v),
             _ => None,
         }
     }
-    fn as_date(&self) -> Option<i32> {
+    pub fn as_date(&self) -> Option<i32> {
         match self {
             Scalar::Date(v) => Some(*v),
             _ => None,
@@ -142,6 +143,7 @@ impl Scalar {
             Scalar::F64(_) => DataType::Float64,
             Scalar::Date(_) => DataType::Date,
             Scalar::String(_) => DataType::Varchar,
+            Scalar::Bool(_) => DataType::Boolean,
         }
     }
     // None when the two can't be ordered: different types, or a NaN.
@@ -180,6 +182,7 @@ pub enum VectorData {
     Float64(Vec<f64>),
     Date(Vec<i32>), // days since 1970-01-01
     Varchar(StringVector),
+    Boolean(Vec<bool>),
 }
 // mimic on disk strings
 #[derive(Debug, PartialEq, Clone)]
@@ -275,6 +278,7 @@ impl VectorData {
             DataType::Float64 => VectorData::Float64(Vec::new()),
             DataType::Date => VectorData::Date(Vec::new()),
             DataType::Varchar => VectorData::Varchar(StringVector::new()),
+            DataType::Boolean => VectorData::Boolean(Vec::new()),
         }
     }
     // The catalog type these values belong to; the reverse of `new`.
@@ -284,6 +288,7 @@ impl VectorData {
             VectorData::Float64(_) => DataType::Float64,
             VectorData::Date(_) => DataType::Date,
             VectorData::Varchar(_) => DataType::Varchar,
+            VectorData::Boolean(_) => DataType::Boolean,
         }
     }
     pub fn len(&self) -> usize {
@@ -292,6 +297,7 @@ impl VectorData {
             VectorData::Float64(v) => v.len(),
             VectorData::Date(v) => v.len(),
             VectorData::Varchar(v) => v.len(),
+            VectorData::Boolean(v) => v.len(),
         }
     }
     /// Copies rows start..start + count into a new VectorData; the source is left unchanged.
@@ -306,6 +312,7 @@ impl VectorData {
             VectorData::Date(v) => VectorData::Date(v[range].to_vec()),
             // ALLOC: two buffers (offsets, bytes) per DataChunk, one memcpy each.
             VectorData::Varchar(v) => VectorData::Varchar(v.slice(start, count)),
+            VectorData::Boolean(v) => VectorData::Boolean(v[range].to_vec()),
         }
     }
     pub fn format(&self, row: usize) -> String {
@@ -314,6 +321,7 @@ impl VectorData {
             VectorData::Float64(v) => v[row].to_string(),
             VectorData::Date(v) => format_date(v[row]),
             VectorData::Varchar(v) => v.get(row).to_string(),
+            VectorData::Boolean(v) => v[row].to_string(),
         }
     }
 }
@@ -410,6 +418,22 @@ impl Vector {
 
                 Vector {
                     data: VectorData::Varchar(taken),
+                    validity,
+                }
+            }
+            VectorData::Boolean(v) => {
+                let mut taken = Vec::with_capacity(rows.len());
+
+                for (out_idx, &r) in rows.iter().enumerate() {
+                    let row_idx = r as usize;
+                    taken.push(v[row_idx]);
+                    if !self.validity.is_valid(row_idx) {
+                        Bitmap::set_null(&mut validity, out_idx);
+                    }
+                }
+
+                Vector {
+                    data: VectorData::Boolean(taken),
                     validity,
                 }
             }
@@ -670,26 +694,57 @@ impl Operator for Sum {
 
 pub struct Filter {
     child_operator: Box<dyn Operator>,
-    predicates: Vec<ColumnRange>,
+    predicate: Expr,
 }
 impl Filter {
-    pub fn new(child_operator: Box<dyn Operator>, predicates: Vec<ColumnRange>) -> Self {
+    pub fn new(child_operator: Box<dyn Operator>, predicate: Expr) -> Self {
         Filter {
             child_operator,
-            predicates,
+            predicate,
         }
     }
 }
 impl Operator for Filter {
     fn next(&mut self) -> Result<Option<DataChunk>, String> {
         while let Some(mut data) = self.child_operator.next()? {
-            // The first predicate builds the selection, the rest narrow it. With no
-            // predicates the selection stays None and every row passes through.
-            apply_predicates(&data.columns, &self.predicates, &mut data.selection)?;
+            match self.predicate.eval(&data)? {
+                Datum::Constant {
+                    value: Scalar::Bool(true),
+                    ..
+                } => {}
+                Datum::Constant {
+                    value: Scalar::Bool(false),
+                    ..
+                } => continue,
+                Datum::Flat(Vector {
+                    data: VectorData::Boolean(keep),
+                    validity,
+                }) => {
+                    let passes = |i: usize| validity.is_valid(i) && keep[i];
+                    match &mut data.selection {
+                        None => {
+                            let mut s = Vec::with_capacity(keep.len());
+                            for i in 0..keep.len() {
+                                if passes(i) {
+                                    s.push(i as u16);
+                                }
+                            }
+                            data.selection = Some(s);
+                        }
+                        // An earlier operator already dropped rows: keep only those that pass.
+                        Some(s) => s.retain(|&i| passes(i as usize)),
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "filter predicate must be Boolean, got {:?}",
+                        other.data_type()
+                    ));
+                }
+            }
             if let Some(selection) = &data.selection {
                 data.active_count = selection.len();
             }
-            // No rows passed: pull the next chunk, so a chunk from Filter always has rows.
             if data.active_count > 0 {
                 return Ok(Some(data));
             }
@@ -784,6 +839,10 @@ impl Datum {
                         validity: Bitmap::all_valid(len),
                     }
                 }
+                Scalar::Bool(v) => Vector {
+                    data: VectorData::Boolean(vec![v; len]),
+                    validity: Bitmap::all_valid(len),
+                },
             },
             Datum::Flat(v) => v,
         }
@@ -916,6 +975,7 @@ fn encode_key(chunk: &DataChunk, group_by: &[usize], row: usize, out: &mut Vec<u
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
+            VectorData::Boolean(v) => out.push(v[row] as u8),
         }
     }
 }
@@ -927,6 +987,7 @@ fn push_value(dst: &mut VectorData, src: &VectorData, row: usize) -> Result<(), 
         (VectorData::Float64(d), VectorData::Float64(s)) => d.push(s[row]),
         (VectorData::Date(d), VectorData::Date(s)) => d.push(s[row]),
         (VectorData::Varchar(d), VectorData::Varchar(s)) => d.push(s.get(row)),
+        (VectorData::Boolean(d), VectorData::Boolean(s)) => d.push(s[row]),
         (d, s) => {
             return Err(format!(
                 "group key type changed from {:?} to {:?}",
