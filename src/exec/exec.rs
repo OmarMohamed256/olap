@@ -865,7 +865,7 @@ impl Datum {
                 let v = values.take_rows(indices);
                 Cow::Owned(Vector {
                     data: v.data,
-                    validity: validity.clone(),
+                    validity: Bitmap::and(&v.validity, validity),
                 })
             }
         }
@@ -924,6 +924,14 @@ impl Expr {
                 for a in args {
                     values.push(a.eval(chunk)?);
                 }
+                if let Some(peeled) = peel(*kernel, &values)? {
+                    return Ok(peeled);
+                }
+                for v in values.iter_mut() {
+                    if let Datum::Dictionary(_) = v {
+                        *v = Datum::Flat(v.to_flat().into_owned());
+                    }
+                }
                 kernel(values)
             }
         }
@@ -935,6 +943,46 @@ impl Expr {
             Expr::Call { ret, .. } => *ret,
         }
     }
+}
+fn peel(kernel: Kernel, args: &[Datum]) -> Result<Option<Datum>, String> {
+    let mut dict: Option<&Dictionary> = None;
+    for a in args {
+        match a {
+            Datum::Dictionary(d) => {
+                if dict.is_some() {
+                    return Ok(None);
+                }
+                dict = Some(d);
+            }
+            Datum::Constant { .. } => {}
+            Datum::Flat(_) => return Ok(None),
+        }
+    }
+    let Some(d) = dict else {
+        return Ok(None);
+    };
+    if d.values.data.len() >= d.indices.len() {
+        return Ok(None);
+    }
+    // only deterministic functions may be peeled and every function registered today is deterministic
+    let n = d.values.data.len();
+    let mut peeled_args = Vec::with_capacity(args.len());
+    for a in args {
+        peeled_args.push(match a {
+            Datum::Dictionary(d) => Datum::Flat((*d.values).clone()),
+            Datum::Constant { value, .. } => Datum::Constant {
+                value: value.clone(),
+                len: n,
+            },
+            Datum::Flat(_) => unreachable!("rule 1 returned for Flat arguments"),
+        });
+    }
+    let out = kernel(peeled_args)?;
+    Ok(Some(Datum::Dictionary(Dictionary {
+        indices: d.indices.clone(),
+        validity: d.validity.clone(),
+        values: Arc::new(out.flatten()),
+    })))
 }
 pub struct Project {
     child_operator: Box<dyn Operator>,
