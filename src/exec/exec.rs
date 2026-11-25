@@ -350,7 +350,7 @@ pub struct Vector {
     pub validity: Bitmap, // one bit per value: which of those values are NULL
 }
 impl Vector {
-    pub fn take_range(&mut self, start: usize, count: usize) -> Vector {
+    pub fn take_range(&self, start: usize, count: usize) -> Vector {
         Vector {
             data: self.data.take_range(start, count),
             validity: self.validity.slice(start, count),
@@ -458,7 +458,7 @@ pub trait Operator {
 pub trait TableSource {
     fn num_row_groups(&self) -> usize;
     fn row_group_num_rows(&self, rg: usize) -> usize;
-    fn read_row_group(&self, rg: usize, columns: &[usize]) -> Result<Vec<Vector>, String>;
+    fn read_row_group(&self, rg: usize, columns: &[usize]) -> Result<Vec<Datum>, String>;
     // Could row group rg hold a row inside every range? true = must read it. The default
     // (no statistics, e.g. CSV) can never rule a group out.
     fn may_match(&self, _rg: usize, _pushed_filters: &[ColumnRange]) -> bool {
@@ -469,6 +469,7 @@ pub trait TableSource {
             .read_row_group(rg, &[column])?
             .pop()
             .unwrap()
+            .flatten()
             .take_rows(rows))
     }
 }
@@ -478,10 +479,10 @@ pub struct Scan {
     // Used only to skip row groups via the source's statistics; rows that fail can still be
     // returned, so a Filter above must check them.
     pushed_filters: Vec<ColumnRange>,
-    current: Vec<Vector>, // decoded columns of the loaded row group, one per entry of columns; empty before the first load
-    curret_rg: usize,     // next rg to load
-    position: usize,      // row in the loaded group to hand out next
-    current_rows: usize,  // how many rows the loaded group has
+    current: Vec<Datum>, // the loaded row group: one Datum per entry of columns (up to 65,536 rows); empty before the first load
+    curret_rg: usize,    // next rg to load
+    position: usize,     // row in the loaded group to hand out next
+    current_rows: usize, // how many rows the loaded group has
     skipped_groups: usize, // groups pushed_filters ruled out, never read
 
     predicates: Vec<ColumnRange>, // row-level filter; column = Scan position (like Filter)
@@ -548,16 +549,12 @@ impl Operator for Scan {
             let may_match = self.source.may_match(self.curret_rg, &self.pushed_filters);
             if may_match {
                 if self.predicates.is_empty() {
-                    // FREE: assigning drops the previous group: its large Vecs (munmap), Varchar
-                    // included, since each column is just two buffers now.
                     self.current = self.source.read_row_group(self.curret_rg, &self.columns)?;
                     self.current_rows = self.source.row_group_num_rows(self.curret_rg); // same group as the read
                     // Vectors that don't match the source's own row count are a source bug: say so here,
                     // not later as a confusing take_range panic.
                     debug_assert!(
-                        self.current
-                            .iter()
-                            .all(|v| v.data.len() == self.current_rows),
+                        self.current.iter().all(|v| v.len() == self.current_rows),
                         "row group {} returned Vectors that don't have {} rows",
                         self.curret_rg,
                         self.current_rows
@@ -571,7 +568,12 @@ impl Operator for Scan {
                         .map(|&p| self.columns[p])
                         .collect();
 
-                    let filter_vecs = self.source.read_row_group(rg, &table_cols)?;
+                    let filter_vecs: Vec<Vector> = self
+                        .source
+                        .read_row_group(rg, &table_cols)?
+                        .into_iter()
+                        .map(Datum::flatten)
+                        .collect();
                     debug_assert!(self.source.row_group_num_rows(rg) <= 65_536);
 
                     let mut sel = None;
@@ -596,7 +598,7 @@ impl Operator for Scan {
                                 }
                             }
                         }
-                        self.current = dense;
+                        self.current = dense.into_iter().map(Datum::Flat).collect();
                         self.current_rows = rows.len();
                         self.position = 0;
                     }
@@ -611,8 +613,8 @@ impl Operator for Scan {
         // cuts each col into 2048 pieces and passes them up the operator tree
         let columns: Vec<Datum> = self
             .current
-            .iter_mut()
-            .map(|col| Datum::Flat(col.take_range(self.position, count)))
+            .iter()
+            .map(|col| col.take_range(self.position, count))
             .collect();
 
         self.position += count;
@@ -799,9 +801,9 @@ fn apply_range<T: PartialOrd + Copy>(
 }
 #[derive(Clone)]
 pub struct Dictionary {
-    indices: Vec<u16>,   // one code per row
-    validity: Bitmap,    // per row, as on disk
-    values: Arc<Vector>, // the distinct values, shared by a row group's 32 chunks
+    pub indices: Vec<u16>,   // one code per row
+    pub validity: Bitmap,    // per row, as on disk
+    pub values: Arc<Vector>, // the distinct values, shared by a row group's 32 chunks
 }
 #[derive(Clone)]
 pub enum Datum {
@@ -872,6 +874,20 @@ impl Datum {
         match self {
             Datum::Flat(v) => v,
             other => other.to_flat().into_owned(),
+        }
+    }
+    pub fn take_range(&self, start: usize, count: usize) -> Datum {
+        match self {
+            Datum::Flat(v) => Datum::Flat(v.take_range(start, count)),
+            Datum::Constant { value, .. } => Datum::Constant {
+                value: value.clone(),
+                len: count,
+            },
+            Datum::Dictionary(d) => Datum::Dictionary(Dictionary {
+                indices: d.indices[start..start + count].to_vec(),
+                validity: d.validity.slice(start, count),
+                values: Arc::clone(&d.values),
+            }),
         }
     }
 }

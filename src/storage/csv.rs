@@ -1,5 +1,5 @@
 use crate::catalog::TableSchema;
-use crate::exec::exec::{Bitmap, TableSource, Vector, VectorData};
+use crate::exec::exec::{Bitmap, Datum, TableSource, Vector, VectorData};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
@@ -82,7 +82,7 @@ impl TableSource for CsvTable {
         self.columns.first().map_or(0, |column| column.len())
     }
 
-    fn read_row_group(&self, rg: usize, columns: &[usize]) -> Result<Vec<Vector>, String> {
+    fn read_row_group(&self, rg: usize, columns: &[usize]) -> Result<Vec<Datum>, String> {
         if rg != 0 {
             return Err(format!("CSV table has one row group, asked for {rg}"));
         }
@@ -97,10 +97,10 @@ impl TableSource for CsvTable {
                     .get(column)
                     .ok_or(format!("column {column} out of range"))?
                     .clone();
-                Ok(Vector {
+                Ok(Datum::Flat(Vector {
                     data,
                     validity: Bitmap::all_valid(num_rows),
-                })
+                }))
             })
             .collect()
     }

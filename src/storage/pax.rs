@@ -4,14 +4,17 @@ const ROW_GROUP_SIZE: usize = 65_536;
 
 use crate::{
     catalog::{Column, DataType, TableSchema},
-    exec::exec::{Bitmap, ColumnRange, Scalar, StringVector, TableSource, Vector, VectorData},
+    exec::exec::{
+        Bitmap, ColumnRange, Datum, Dictionary, Scalar, StringVector, TableSource, Vector,
+        VectorData,
+    },
 };
-use std::cmp::Ordering;
 use std::collections::{HashMap, hash_map::Entry};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write}; // traits that add read_exact, seek and write_all to File
 use std::ops::Bound;
 use std::os::unix::fs::FileExt; // adds read_exact_at: read at an offset without moving the cursor
+use std::{cmp::Ordering, sync::Arc};
 
 impl Column {
     // A helper to make creating columns less verbose
@@ -791,77 +794,7 @@ impl VectorData {
                         )?))
                     }
                     1 => {
-                        // Dictionary: num_distinct, the distinct values (same layout as plain),
-                        let num_distinct_bytes =
-                            take_bytes(buffer, 4, "Unexpected end reading num of distinct")?;
-                        let num_distinct =
-                            u32::from_le_bytes(num_distinct_bytes.try_into().unwrap());
-                        let mut distinct_offsets: Vec<u32> =
-                            Vec::with_capacity(num_distinct as usize + 1);
-                        let distinct_offsets_bytes = take_bytes(
-                            buffer,
-                            4 * (num_distinct as usize + 1),
-                            "Unexpected end reading distinct offsets",
-                        )?;
-                        for piece in distinct_offsets_bytes.chunks_exact(4) {
-                            distinct_offsets.push(u32::from_le_bytes(piece.try_into().unwrap()));
-                        }
-                        let data_len = distinct_offsets[num_distinct as usize];
-                        let data = take_bytes(
-                            buffer,
-                            data_len as usize,
-                            "Unexpected end reading string data",
-                        )?;
-
-                        let dict_text = std::str::from_utf8(data)
-                            .map_err(|_| "Invalid UTF-8 in string value".to_string())?
-                            .to_string();
-
-                        let distinct_values =
-                            StringVector::from_parts(distinct_offsets, dict_text)?;
-                        let bit_width =
-                            get_bit_width(distinct_values.len().saturating_sub(1) as u64);
-                        let codes: Vec<u32> = BitUnpacker::new(buffer, num_rows, bit_width as u32)?
-                            .map(|code| code as u32)
-                            .collect();
-
-                        // Pass 1: check every code and build the output offsets.
-                        // A code past the distinct values would index out of bounds.
-                        let distinct_offsets = distinct_values.offsets();
-                        let mut offsets: Vec<u32> = Vec::with_capacity(num_rows + 1);
-                        let mut end: usize = 0;
-                        offsets.push(0);
-                        for &code in &codes {
-                            let code = code as usize;
-                            if code >= distinct_values.len() {
-                                return Err(format!(
-                                    "Corrupted data: code {code} but only {num_distinct} distinct values"
-                                ));
-                            }
-                            end += (distinct_offsets[code + 1] - distinct_offsets[code]) as usize;
-                            offsets.push(u32::try_from(end).map_err(|_| {
-                                "Corrupted data: decoded strings exceed 4 GB".to_string()
-                            })?);
-                        }
-
-                        // Pass 2: copy each row's bytes out of the distinct values. Bytes, not
-                        // &str: slicing a &str checks character boundaries on every row.
-                        // ALLOC: one buffer of exactly `end` bytes per chunk.
-                        let distinct_bytes = distinct_values.data().as_bytes();
-                        let mut data: Vec<u8> = Vec::with_capacity(end);
-                        for &code in &codes {
-                            let code = code as usize;
-                            let range = distinct_offsets[code] as usize
-                                ..distinct_offsets[code + 1] as usize;
-                            data.extend_from_slice(&distinct_bytes[range]);
-                        }
-                        // Pieces of valid UTF-8 joined at their boundaries stay valid, but checking
-                        // is one fast pass and keeps this safe.
-                        let text = String::from_utf8(data)
-                            .map_err(|_| "Invalid UTF-8 in string value".to_string())?;
-                        Ok(VectorData::Varchar(StringVector::from_parts(
-                            offsets, text,
-                        )?))
+                        unreachable!("Datum::decode handles dictionary chunks")
                     }
                     tag => Err(format!("Corrupted data: unknown encoding tag {tag}")),
                 }
@@ -1083,7 +1016,8 @@ impl Vector {
             VectorData::Boolean(_) => unreachable!("PAX does not store Boolean columns"),
         }
     }
-
+}
+impl Datum {
     pub fn decode(
         buffer: &mut &[u8],
         ty: DataType,
@@ -1100,11 +1034,75 @@ impl Vector {
         } else {
             Bitmap::all_valid(num_rows) // ALLOC: 8 KB per chunk, filled with 1s; small
         };
+        if ty == DataType::Varchar && buffer.first() == Some(&(EncodingTag::Dictionary as u8)) {
+            take_bytes(buffer, 1, "Unexpected end reading encoding tag")?;
+            let (indices, distinct) = decode_dictionary(buffer, num_rows)?;
+            let n = distinct.len();
+            return Ok(Datum::Dictionary(Dictionary {
+                indices,
+                validity,
+                values: Arc::new(Vector {
+                    data: VectorData::Varchar(distinct),
+                    validity: Bitmap::all_valid(n),
+                }),
+            }));
+        }
         let data = VectorData::decode(buffer, ty, num_rows)?;
-        Ok(Vector { data, validity })
+        Ok(Datum::Flat(Vector { data, validity }))
     }
 }
+// A dictionary chunk after its tag: num_distinct, the distinct values (same layout as plain),
+// then one bit-packed code per row. Returns the codes and the distinct values, without
+// expanding the strings.
+fn decode_dictionary(
+    buffer: &mut &[u8],
+    num_rows: usize,
+) -> Result<(Vec<u16>, StringVector), String> {
+    let num_distinct_bytes = take_bytes(buffer, 4, "Unexpected end reading num of distinct")?;
+    let num_distinct = u32::from_le_bytes(num_distinct_bytes.try_into().unwrap());
+    let mut distinct_offsets: Vec<u32> = Vec::with_capacity(num_distinct as usize + 1);
+    let distinct_offsets_bytes = take_bytes(
+        buffer,
+        4 * (num_distinct as usize + 1),
+        "Unexpected end reading distinct offsets",
+    )?;
+    for piece in distinct_offsets_bytes.chunks_exact(4) {
+        distinct_offsets.push(u32::from_le_bytes(piece.try_into().unwrap()));
+    }
+    let data_len = distinct_offsets[num_distinct as usize];
+    let data = take_bytes(
+        buffer,
+        data_len as usize,
+        "Unexpected end reading string data",
+    )?;
 
+    let dict_text = std::str::from_utf8(data)
+        .map_err(|_| "Invalid UTF-8 in string value".to_string())?
+        .to_string();
+
+    let distinct_values = StringVector::from_parts(distinct_offsets, dict_text)?;
+    // Codes are u16, so they reach 65,535: at most 65,536 distinct values, one row group's worth.
+    if distinct_values.len() > ROW_GROUP_SIZE {
+        return Err(format!(
+            "Corrupted data: {} distinct values, more than a row group's {ROW_GROUP_SIZE} rows",
+            distinct_values.len()
+        ));
+    }
+
+    let bit_width = get_bit_width(distinct_values.len().saturating_sub(1) as u64);
+    let mut codes = Vec::with_capacity(num_rows);
+    for code in BitUnpacker::new(buffer, num_rows, bit_width as u32)? {
+        // bit_width rounds up (3 values get 2 bits), so a corrupt code can still point past the end.
+        if code as usize >= distinct_values.len() {
+            return Err(format!(
+                "Corrupted data: code {code} but only {num_distinct} distinct values"
+            ));
+        }
+        codes.push(code as u16);
+    }
+
+    Ok((codes, distinct_values))
+}
 // Bits needed to hold every value up to max_value; 0 when max_value is 0.
 fn get_bit_width(max_value: u64) -> u8 {
     (u64::BITS - max_value.leading_zeros()) as u8
@@ -1274,7 +1272,7 @@ impl PaxFile {
         total
     }
 
-    pub fn read_chunk(&self, group: usize, column: usize) -> Result<Vector, String> {
+    pub fn read_chunk(&self, group: usize, column: usize) -> Result<Datum, String> {
         // Every error names the chunk, so a failure in a 160-chunk scan says which one.
         let context = |e: String| format!("reading row group {group} column {column}: {e}");
 
@@ -1301,7 +1299,7 @@ impl PaxFile {
             .map_err(|e| context(e.to_string()))?;
 
         let mut slice: &[u8] = &chunk_buffer;
-        let vector = Vector::decode(
+        let datum = Datum::decode(
             &mut slice,
             ty,
             rg_metadata.num_rows as usize,
@@ -1315,7 +1313,7 @@ impl PaxFile {
                 slice.len()
             )));
         }
-        Ok(vector)
+        Ok(datum)
     }
 }
 
@@ -1334,7 +1332,7 @@ impl TableSource for PaxFile {
 
     // One read_chunk per requested column, in the order asked; columns not listed are never read.
     // read_chunk already checks the indexes and adds context to errors.
-    fn read_row_group(&self, group: usize, columns: &[usize]) -> Result<Vec<Vector>, String> {
+    fn read_row_group(&self, group: usize, columns: &[usize]) -> Result<Vec<Datum>, String> {
         let group_num = self.num_row_groups();
         if group >= group_num {
             return Err(format!(
@@ -1414,7 +1412,7 @@ impl TableSource for PaxFile {
             .ok_or_else(|| context("column out of range".to_string()))?;
         let ty = self.footer.scheme.columns[column].ty;
         if ty != DataType::Float64 {
-            return Ok(self.read_chunk(rg, column)?.take_rows(rows));
+            return Ok(self.read_chunk(rg, column)?.flatten().take_rows(rows));
         }
         let mut chunk_buffer = vec![0u8; chunk_metadata.chunk_length as usize];
         self.file
@@ -1424,7 +1422,7 @@ impl TableSource for PaxFile {
         let num_rows = rg_metadata.num_rows as usize;
         let bitmap = if chunk_metadata.null_count > 0 {
             let bitmap = Bitmap::decode(&mut slice, num_rows).map_err(context)?;
-            // The footer and the chunk must agree, as Vector::decode checks for read_chunk.
+            // The footer and the chunk must agree, as Datum::decode checks for read_chunk.
             if bitmap.null_count(num_rows) != chunk_metadata.null_count as usize {
                 return Err(context(
                     "chunk null count does not match the footer".to_string(),
