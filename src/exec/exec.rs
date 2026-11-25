@@ -1,8 +1,10 @@
 use crate::{catalog::DataType, exec::registry::Kernel};
 use std::{
+    borrow::Cow,
     cmp::{Ordering, min},
     collections::HashMap,
     ops::{Bound, RangeBounds},
+    sync::Arc,
 };
 
 pub const VECTOR_SIZE: usize = 2048;
@@ -444,8 +446,8 @@ impl Vector {
 // A batch of rows across several columns, the unit operators pass to each other.
 // A PAX row group (65,536 rows) splits into 32 DataChunks.
 pub struct DataChunk {
-    pub columns: Vec<Vector>, // one Vector per column, e.g. 16 for SELECT * FROM lineitem
-    pub active_count: usize,  // number of active rows <= 2048
+    pub columns: Vec<Datum>,
+    pub active_count: usize, // number of active rows <= 2048
     pub selection: Option<Vec<u16>>,
 }
 
@@ -607,12 +609,10 @@ impl Operator for Scan {
         // Hand out the next piece: up to VECTOR_SIZE rows from position.
         let count = std::cmp::min(VECTOR_SIZE, self.current_rows - self.position);
         // cuts each col into 2048 pieces and passes them up the operator tree
-        // ALLOC: one Vec<Vector> per DataChunk plus, per column, a bitmap copy and a Vec
-        // (fixed width: a copy; Varchar: offsets and one byte range, see StringVector::slice).
-        let columns: Vec<Vector> = self
+        let columns: Vec<Datum> = self
             .current
             .iter_mut()
-            .map(|col| col.take_range(self.position, count))
+            .map(|col| Datum::Flat(col.take_range(self.position, count)))
             .collect();
 
         self.position += count;
@@ -647,7 +647,8 @@ impl Operator for Sum {
             let input = data
                 .columns
                 .first()
-                .ok_or_else(|| "sum input chunk has no columns".to_string())?;
+                .ok_or_else(|| "sum input chunk has no columns".to_string())?
+                .to_flat();
             match &input.data {
                 VectorData::Float64(column) => {
                     let bitmap = &input.validity;
@@ -682,10 +683,10 @@ impl Operator for Sum {
             validity.set_null(0);
         }
         Ok(Some(DataChunk {
-            columns: vec![Vector {
+            columns: vec![Datum::Flat(Vector {
                 data: VectorData::Float64(vec![total]),
                 validity,
-            }],
+            })],
             active_count: 1,
             selection: None,
         }))
@@ -796,55 +797,81 @@ fn apply_range<T: PartialOrd + Copy>(
         }
     }
 }
-
+#[derive(Clone)]
+pub struct Dictionary {
+    indices: Vec<u16>,   // one code per row
+    validity: Bitmap,    // per row, as on disk
+    values: Arc<Vector>, // the distinct values, shared by a row group's 32 chunks
+}
+#[derive(Clone)]
 pub enum Datum {
     Flat(Vector),
     Constant { value: Scalar, len: usize },
+    Dictionary(Dictionary),
 }
 impl Datum {
     pub fn len(&self) -> usize {
         match self {
             Datum::Constant { len, .. } => *len,
             Datum::Flat(v) => v.data.len(),
+            Datum::Dictionary(d) => d.indices.len(),
         }
     }
     pub fn data_type(&self) -> DataType {
         match self {
             Datum::Flat(v) => v.data.data_type(),
             Datum::Constant { value, .. } => value.data_type(),
+            Datum::Dictionary(d) => d.values.data.data_type(),
+        }
+    }
+    pub fn to_flat(&self) -> Cow<'_, Vector> {
+        match self {
+            Datum::Flat(v) => Cow::Borrowed(v),
+            Datum::Constant { value, len } => Cow::Owned(match value {
+                Scalar::Date(v) => Vector {
+                    data: VectorData::Date(vec![*v; *len]),
+                    validity: Bitmap::all_valid(*len),
+                },
+                Scalar::F64(v) => Vector {
+                    data: VectorData::Float64(vec![*v; *len]),
+                    validity: Bitmap::all_valid(*len),
+                },
+                Scalar::I64(v) => Vector {
+                    data: VectorData::Int64(vec![*v; *len]),
+                    validity: Bitmap::all_valid(*len),
+                },
+                Scalar::Bool(v) => Vector {
+                    data: VectorData::Boolean(vec![*v; *len]),
+                    validity: Bitmap::all_valid(*len),
+                },
+                Scalar::String(v) => {
+                    let mut strings = StringVector::new(); // offsets = [0], data = ""
+                    for _ in 0..*len {
+                        strings.push(v); // data grows by v, offsets gets the new end
+                    }
+                    Vector {
+                        data: VectorData::Varchar(strings),
+                        validity: Bitmap::all_valid(*len),
+                    }
+                }
+            }),
+            Datum::Dictionary(Dictionary {
+                indices,
+                validity,
+                values,
+            }) => {
+                let v = values.take_rows(indices);
+                Cow::Owned(Vector {
+                    data: v.data,
+                    validity: validity.clone(),
+                })
+            }
         }
     }
     pub fn flatten(self) -> Vector {
         match self {
-            Datum::Constant { value, len } => match value {
-                Scalar::Date(v) => Vector {
-                    data: VectorData::Date(vec![v; len]),
-                    validity: Bitmap::all_valid(len),
-                },
-                Scalar::F64(v) => Vector {
-                    data: VectorData::Float64(vec![v; len]),
-                    validity: Bitmap::all_valid(len),
-                },
-                Scalar::I64(v) => Vector {
-                    data: VectorData::Int64(vec![v; len]),
-                    validity: Bitmap::all_valid(len),
-                },
-                Scalar::String(v) => {
-                    let mut strings = StringVector::new(); // offsets = [0], data = ""
-                    for _ in 0..len {
-                        strings.push(&v); // data grows by v, offsets gets the new end
-                    }
-                    Vector {
-                        data: VectorData::Varchar(strings),
-                        validity: Bitmap::all_valid(len),
-                    }
-                }
-                Scalar::Bool(v) => Vector {
-                    data: VectorData::Boolean(vec![v; len]),
-                    validity: Bitmap::all_valid(len),
-                },
-            },
             Datum::Flat(v) => v,
+            other => other.to_flat().into_owned(),
         }
     }
 }
@@ -867,10 +894,10 @@ impl Expr {
                     .columns
                     .get(*i)
                     .ok_or_else(|| format!("project column {i} not in chunk"))?;
-                Ok(Datum::Flat(column.clone()))
+                Ok(column.clone())
             }
             Expr::Literal(c) => {
-                let n = chunk.columns[0].data.len();
+                let n = chunk.columns[0].len();
                 Ok(Datum::Constant {
                     value: c.clone(),
                     len: n,
@@ -911,9 +938,9 @@ impl Operator for Project {
         let Some(mut data) = self.child_operator.next()? else {
             return Ok(None);
         };
-        let mut cols: Vec<Vector> = Vec::with_capacity(self.exprs.len());
+        let mut cols: Vec<Datum> = Vec::with_capacity(self.exprs.len());
         for expr in &self.exprs {
-            cols.push(expr.eval(&data)?.flatten());
+            cols.push(expr.eval(&data)?);
         }
         data.columns = cols;
         Ok(Some(data))
@@ -957,10 +984,10 @@ pub struct HashAggregate {
     built: bool,                 // has the child been drained yet?
     emitted: usize,              // groups already returned
 }
-fn encode_key(chunk: &DataChunk, group_by: &[usize], row: usize, out: &mut Vec<u8>) {
+fn encode_key(columns: &[Cow<'_, Vector>], group_by: &[usize], row: usize, out: &mut Vec<u8>) {
     out.clear();
     for &c in group_by {
-        let col = &chunk.columns[c];
+        let col = &columns[c];
         if !col.validity.is_valid(row) {
             out.push(0);
             continue; // a NULL slot still holds a placeholder value; skip it
@@ -1036,15 +1063,18 @@ impl HashAggregate {
     pub fn build(&mut self) -> Result<(), String> {
         let mut scratch: Vec<u8> = Vec::new();
         let mut group_ids: Vec<usize> = Vec::new();
+
         while let Some(chunk) = self.child_operator.next()? {
             scratch.clear();
             group_ids.clear();
+            let cols: Vec<Cow<'_, Vector>> = chunk.columns.iter().map(|c| c.to_flat()).collect();
+
             if self.group_keys.is_empty() {
                 for &c in &self.group_by {
                     // intialize an empty group keys with correct data types
                     // 0(INT)     [     ,          ] (not actually allocated)
                     // 1(VARCHAR) [     ,          ] (not actually allocated)
-                    let column_data_type = chunk.columns[c].data.data_type();
+                    let column_data_type = cols[c].data.data_type();
                     self.group_keys.push(VectorData::new(column_data_type));
                 }
             }
@@ -1054,7 +1084,7 @@ impl HashAggregate {
             };
             // pass A
             for &row in &rows {
-                encode_key(&chunk, &self.group_by, row, &mut scratch);
+                encode_key(&cols, &self.group_by, row, &mut scratch);
                 let g = match self.groups.get(scratch.as_slice()) {
                     Some(&g) => g,
                     None => {
@@ -1063,7 +1093,7 @@ impl HashAggregate {
                         self.groups.insert(scratch.clone(), g);
                         // i = position in group_by (indexes group_keys), col = chunk column
                         for (i, &col) in self.group_by.iter().enumerate() {
-                            let vector = &chunk.columns[col];
+                            let vector = &cols[col];
                             push_value(&mut self.group_keys[i], &vector.data, row)?;
                             self.key_validity[i].push(vector.validity.is_valid(row));
                         }
@@ -1103,7 +1133,7 @@ impl HashAggregate {
                         sums,
                         counts,
                     } => {
-                        let column = &chunk.columns[*input];
+                        let column = &cols[*input];
                         let VectorData::Float64(values) = &column.data else {
                             return Err(format!(
                                 "cannot sum a {:?} column",
@@ -1184,7 +1214,7 @@ impl HashAggregate {
         }
         self.emitted += count;
         Ok(Some(DataChunk {
-            columns,
+            columns: columns.into_iter().map(Datum::Flat).collect(),
             active_count: count,
             selection: None,
         }))

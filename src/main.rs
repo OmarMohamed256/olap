@@ -220,7 +220,7 @@ fn q6_benchmark(
             .unwrap()
             .unwrap()
     });
-    println!("Q6: {}", chunk.columns[0].data.format(0));
+    println!("Q6: {}", chunk.columns[0].to_flat().data.format(0));
     Ok(())
 }
 
@@ -312,9 +312,12 @@ fn q1(pax_path: &str, schema: &TableSchema, registry: &Registry) -> Result<(), S
             let cells: Vec<String> = chunk
                 .columns
                 .iter()
-                .map(|c| match c.validity.is_valid(row) {
-                    true => c.data.format(row),
-                    false => "NULL".to_string(),
+                .map(|c| {
+                    let c = c.to_flat();
+                    match c.validity.is_valid(row) {
+                        true => c.data.format(row),
+                        false => "NULL".to_string(),
+                    }
                 })
                 .collect();
             lines.push(cells.join(" | "));
@@ -364,9 +367,12 @@ fn limit_demo(pax_path: &str, schema: &TableSchema, n: &str) -> Result<(), Strin
                 let cells: Vec<String> = chunk
                     .columns
                     .iter()
-                    .map(|c| match c.validity.is_valid(row) {
-                        true => c.data.format(row),
-                        false => "NULL".to_string(),
+                    .map(|c| {
+                        let c = c.to_flat();
+                        match c.validity.is_valid(row) {
+                            true => c.data.format(row),
+                            false => "NULL".to_string(),
+                        }
                     })
                     .collect();
                 println!("{}", cells.join(" | "));

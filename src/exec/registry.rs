@@ -112,7 +112,11 @@ impl Registry {
         })
     }
 }
-pub fn binary_f64(left: Datum, right: Datum, op: fn(f64, f64) -> f64) -> Result<Datum, String> {
+pub fn binary_f64(
+    left: Datum,
+    right: Datum,
+    op: impl Fn(f64, f64) -> f64,
+) -> Result<Datum, String> {
     match (left, right) {
         (
             Datum::Flat(Vector {
@@ -181,6 +185,9 @@ pub fn binary_f64(left: Datum, right: Datum, op: fn(f64, f64) -> f64) -> Result<
             value: Scalar::F64(op(l_val, r_val)),
             len,
         }),
+        (Datum::Dictionary(_), _) | (_, Datum::Dictionary(_)) => Err(
+            "binary: kernels never see dictionaries; eval peels or flattens them first".to_string(),
+        ),
         (a, b) => Err(format!(
             "arithmetic needs (Float64, Float64), got ({:?}, {:?})",
             a.data_type(),
@@ -279,7 +286,7 @@ impl Native for bool {
 fn binary<L: Native, R: Native, O: Native>(
     left: Datum,
     right: Datum,
-    op: fn(L, R) -> O,
+    op: impl Fn(L, R) -> O,
 ) -> Result<Datum, String> {
     match (left, right) {
         (Datum::Flat(l), Datum::Flat(r)) => {
@@ -329,6 +336,9 @@ fn binary<L: Native, R: Native, O: Native>(
                 len,
             })
         }
+        (Datum::Dictionary(_), _) | (_, Datum::Dictionary(_)) => Err(
+            "binary: kernels never see dictionaries; eval peels or flattens them first".to_string(),
+        ),
     }
 }
 
