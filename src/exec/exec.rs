@@ -724,19 +724,24 @@ impl Operator for Filter {
                     validity,
                 }) => {
                     let passes = |i: usize| validity.is_valid(i) && keep[i];
-                    match &mut data.selection {
-                        None => {
-                            let mut s = Vec::with_capacity(keep.len());
-                            for i in 0..keep.len() {
-                                if passes(i) {
-                                    s.push(i as u16);
-                                }
-                            }
-                            data.selection = Some(s);
-                        }
-                        // An earlier operator already dropped rows: keep only those that pass.
-                        Some(s) => s.retain(|&i| passes(i as usize)),
+                    select(&mut data.selection, keep.len(), passes);
+                }
+                Datum::Dictionary(d) => {
+                    let VectorData::Boolean(keep) = &d.values.data else {
+                        return Err(format!(
+                            "filter predicate must be Boolean, got {:?}",
+                            d.values.data.data_type()
+                        ));
+                    };
+                    let value_passes: Vec<bool> = (0..keep.len())
+                        .map(|c| d.values.validity.is_valid(c) && keep[c])
+                        .collect();
+                    if !value_passes.contains(&true) {
+                        continue; // drop the whole chunk, like the Constant false arm
                     }
+                    let passes =
+                        |i: usize| d.validity.is_valid(i) && value_passes[d.indices[i] as usize];
+                    select(&mut data.selection, d.indices.len(), passes);
                 }
                 other => {
                     return Err(format!(
@@ -756,6 +761,22 @@ impl Operator for Filter {
     }
 }
 
+// Narrows `selection` to the rows where passes(row) is true.
+fn select(selection: &mut Option<Vec<u16>>, num_rows: usize, passes: impl Fn(usize) -> bool) {
+    match selection {
+        None => {
+            let mut s = Vec::with_capacity(num_rows);
+            for i in 0..num_rows {
+                if passes(i) {
+                    s.push(i as u16);
+                }
+            }
+            *selection = Some(s);
+        }
+        // An earlier operator already dropped rows: keep only those that pass.
+        Some(s) => s.retain(|&i| passes(i as usize)),
+    }
+}
 // A predicate's bounds as the column's own type, e.g. Bound<Scalar> -> Bound<i32> with
 // Scalar::as_date, so apply_range compares plain values.
 fn bounds_of<T>(
