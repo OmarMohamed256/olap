@@ -30,6 +30,7 @@ pub fn divide(args: Vec<Datum>) -> Result<Datum, String> {
     let right = it.next().unwrap();
     binary_f64(left, right, |a, b| a / b)
 }
+
 pub struct Signature {
     pub args: Vec<DataType>,
     pub ret: DataType,
@@ -75,6 +76,12 @@ impl Registry {
             vec![DataType::Date, DataType::Int64],
             DataType::Date,
             subtract_days,
+        );
+        r.register(
+            "like",
+            vec![DataType::Varchar, DataType::Varchar],
+            DataType::Boolean,
+            like,
         );
         r
     }
@@ -392,4 +399,92 @@ pub fn subtract_days(args: Vec<Datum>) -> Result<Datum, String> {
     let left = it.next().unwrap();
     let right = it.next().unwrap();
     binary::<i32, i64, i32>(left, right, |d, n| d - n as i32)
+}
+// A LIKE pattern, classified once per call so each row runs one plain string test.
+enum Like {
+    Exact(String),
+    StartsWith(String),
+    EndsWith(String),
+    Contains(String),
+    General(Vec<char>),
+}
+impl Like {
+    fn matches(&self, s: &str) -> bool {
+        match self {
+            Like::Exact(v) => s == v,
+            Like::StartsWith(v) => s.starts_with(v.as_str()),
+            Like::Contains(v) => s.contains(v.as_str()),
+            Like::EndsWith(v) => s.ends_with(v.as_str()),
+            Like::General(p) => like_general(p, s),
+        }
+    }
+}
+fn like_general(p: &[char], s: &str) -> bool {
+    let mut si = 0; // where we are in the text
+    let mut pi = 0; // where we are in the pattern
+    let mut star: Option<(usize, usize)> = None; // the last %: (pattern spot after it, text spot it started at)
+    while si < s.len() {
+        let c = s[si..].chars().next().unwrap();
+        if pi < p.len() && p[pi] == '%' {
+            star = Some((pi + 1, si));
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == c) {
+            pi += 1;
+            si += c.len_utf8();
+        } else if let Some((sp, ss)) = star {
+            let skipped = s[ss..].chars().next().unwrap();
+            let ss = ss + skipped.len_utf8();
+            star = Some((sp, ss));
+            pi = sp;
+            si = ss;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&ch| ch == '%')
+}
+fn classify(pattern: &str) -> Like {
+    if pattern.contains('_') {
+        return Like::General(pattern.chars().collect());
+    }
+    let parts: Vec<&str> = pattern.split('%').collect();
+    match parts.as_slice() {
+        [exact] => Like::Exact(exact.to_string()),
+        [prefix, ""] => Like::StartsWith(prefix.to_string()),
+        ["", suffix] => Like::EndsWith(suffix.to_string()),
+        ["", middle, ""] => Like::Contains(middle.to_string()),
+        _ => Like::General(pattern.chars().collect()),
+    }
+}
+
+// text LIKE pattern: the arguments come in SQL order, (text, pattern).
+pub fn like(args: Vec<Datum>) -> Result<Datum, String> {
+    let mut it = args.into_iter();
+    let text = it.next().unwrap();
+    let pattern = it.next().unwrap();
+    let Datum::Constant {
+        value: Scalar::String(p),
+        ..
+    } = pattern
+    else {
+        return Err("like: the pattern must be a constant string".to_string());
+    };
+
+    let Datum::Flat(Vector {
+        data: VectorData::Varchar(s),
+        validity,
+    }) = text
+    else {
+        return Err("like: the text must be a flat Varchar column".to_string());
+    };
+
+    let m = classify(&p);
+    let mut out = Vec::with_capacity(s.len());
+    for i in 0..s.len() {
+        out.push(m.matches(s.get(i)));
+    }
+    Ok(Datum::Flat(Vector {
+        data: VectorData::Boolean(out),
+        validity,
+    }))
 }

@@ -37,6 +37,7 @@ const Q1_COLUMNS: [usize; 7] = [4, 5, 6, 7, 8, 9, 10];
 // `olap q6 [runs]`        time TPC-H Q6 and print its answer
 // `olap q1`               run TPC-H Q1 once and print its 4 rows
 // `olap limit <n>`        Scan -> Limit(n) over all of lineitem; prints rows when n <= 20
+// `olap like <col> <pat>` count lineitem rows WHERE <col> LIKE <pat>, e.g. l_shipmode '%AIR'
 // `olap pushdown`         how many row groups a filter on l_orderkey skips
 // `olap pax 8,9 [runs]`   only scan those columns, so perf measures one workload
 //                         instead of the whole program (see docs/profiling.md)
@@ -61,6 +62,10 @@ fn main() {
         "limit" => match args.get(2) {
             Some(n) => limit_demo(&pax_path, schema, n),
             None => Err("usage: olap limit <n>".to_string()),
+        },
+        "like" => match (args.get(2), args.get(3)) {
+            (Some(column), Some(pattern)) => like_demo(&pax_path, schema, &registry, column, pattern),
+            _ => Err("usage: olap like <column> <pattern>".to_string()),
         },
         "pushdown" => pushdown_demo(&pax_path),
         "pax" => match args.get(2) {
@@ -339,6 +344,38 @@ fn q1(pax_path: &str, schema: &TableSchema, registry: &Registry) -> Result<(), S
 
 // SELECT * FROM lineitem LIMIT n, as a plan: Scan over every column -> Limit(n).
 // Prints the rows only when n <= 20; always prints how many came out and how long it took.
+// Scan(column) -> Filter(column LIKE pattern), then counts the rows that pass.
+fn like_demo(
+    pax_path: &str,
+    schema: &TableSchema,
+    registry: &Registry,
+    column: &str,
+    pattern: &str,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let c = schema
+        .columns
+        .iter()
+        .position(|col| col.name == column)
+        .ok_or_else(|| format!("no column {column} in lineitem"))?;
+    let scan = Scan::new(Box::new(PaxFile::open(pax_path)?), vec![c], Vec::new());
+    let predicate = registry.call(
+        "like",
+        vec![
+            Expr::Column(0),
+            Expr::Literal(Scalar::String(pattern.to_string())),
+        ],
+        &[schema.columns[c].ty],
+    )?;
+    let mut plan = Filter::new(Box::new(scan), predicate);
+    let mut rows = 0;
+    while let Some(chunk) = plan.next()? {
+        rows += chunk.active_count;
+    }
+    println!("{rows} rows where {column} LIKE '{pattern}' in {:.3}s", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn limit_demo(pax_path: &str, schema: &TableSchema, n: &str) -> Result<(), String> {
     let n: usize = n.parse().map_err(|_| format!("bad limit: {n}"))?;
     let start = Instant::now();
