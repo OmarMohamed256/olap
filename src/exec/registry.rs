@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::{
     catalog::DataType,
-    exec::exec::{Bitmap, Datum, Expr, Scalar, Vector, VectorData},
+    exec::exec::{Bitmap, Datum, Expr, Scalar, Vector, VectorData, civil_from_days},
 };
 
 pub type Kernel = fn(args: Vec<Datum>) -> Result<Datum, String>;
@@ -82,6 +82,12 @@ impl Registry {
             vec![DataType::Varchar, DataType::Varchar],
             DataType::Boolean,
             like,
+        );
+        r.register(
+            "extract_year",
+            vec![DataType::Date],
+            DataType::Int64,
+            extract_year,
         );
         r
     }
@@ -349,6 +355,31 @@ fn binary<L: Native, R: Native, O: Native>(
     }
 }
 
+// The one-argument twin of binary: runs op on every value of a column, or once on a constant.
+fn unary<I: Native, O: Native>(input: Datum, op: impl Fn(I) -> O) -> Result<Datum, String> {
+    match input {
+        Datum::Flat(v) => {
+            let i_val =
+                I::values(&v.data).ok_or_else(|| "unary: column has the wrong type".to_string())?;
+            let out = i_val.iter().map(|&x| op(x)).collect();
+            Ok(Datum::Flat(Vector {
+                data: O::into_data(out),
+                validity: v.validity,
+            }))
+        }
+        Datum::Constant { value, len } => {
+            let x = I::scalar(&value)
+                .ok_or_else(|| "unary: constant has the wrong type".to_string())?;
+            Ok(Datum::Constant {
+                value: O::into_scalar(op(x)),
+                len,
+            })
+        }
+        Datum::Dictionary(_) => {
+            Err("unary: kernels never see dictionaries; eval peels or flattens them first".to_string())
+        }
+    }
+}
 // Comparisons on f64 use IEEE rules: any comparison with NaN is false, except ne.
 pub fn lt<T: Native>(args: Vec<Datum>) -> Result<Datum, String> {
     let mut it = args.into_iter();
@@ -456,7 +487,6 @@ fn classify(pattern: &str) -> Like {
         _ => Like::General(pattern.chars().collect()),
     }
 }
-
 // text LIKE pattern: the arguments come in SQL order, (text, pattern).
 pub fn like(args: Vec<Datum>) -> Result<Datum, String> {
     let mut it = args.into_iter();
@@ -487,4 +517,10 @@ pub fn like(args: Vec<Datum>) -> Result<Datum, String> {
         data: VectorData::Boolean(out),
         validity,
     }))
+}
+
+// extract(year from date): the calendar year of a date.
+pub fn extract_year(args: Vec<Datum>) -> Result<Datum, String> {
+    let date = args.into_iter().next().unwrap();
+    unary::<i32, i64>(date, |days| civil_from_days(days).0 as i64)
 }

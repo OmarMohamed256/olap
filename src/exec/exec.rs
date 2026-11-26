@@ -327,10 +327,14 @@ impl VectorData {
         }
     }
 }
-
-/// 9568 -> "1996-03-13". From Howard Hinnant's
-/// "chrono-Compatible Low-Level Date Algorithms".
+// 9568 -> "1996-03-13"
 fn format_date(days: i32) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+/// 9568 -> (1996, 3, 13). From Howard Hinnant's
+/// "chrono-Compatible Low-Level Date Algorithms".
+pub fn civil_from_days(days: i32) -> (i32, i32, i32) {
     let z = days + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -340,7 +344,7 @@ fn format_date(days: i32) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    format!("{y:04}-{m:02}-{d:02}")
+    (y, m, d)
 }
 // One column's values plus validity. In execution it holds up to VECTOR_SIZE (2048) rows;
 // in storage, one Vector of num_rows rows is what a PAX column chunk encodes (see storage/pax.rs).

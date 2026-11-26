@@ -38,6 +38,7 @@ const Q1_COLUMNS: [usize; 7] = [4, 5, 6, 7, 8, 9, 10];
 // `olap q1`               run TPC-H Q1 once and print its 4 rows
 // `olap limit <n>`        Scan -> Limit(n) over all of lineitem; prints rows when n <= 20
 // `olap like <col> <pat>` count lineitem rows WHERE <col> LIKE <pat>, e.g. l_shipmode '%AIR'
+// `olap years`            SELECT extract_year(l_shipdate), count(*) FROM lineitem GROUP BY 1
 // `olap pushdown`         how many row groups a filter on l_orderkey skips
 // `olap pax 8,9 [runs]`   only scan those columns, so perf measures one workload
 //                         instead of the whole program (see docs/profiling.md)
@@ -67,6 +68,7 @@ fn main() {
             (Some(column), Some(pattern)) => like_demo(&pax_path, schema, &registry, column, pattern),
             _ => Err("usage: olap like <column> <pattern>".to_string()),
         },
+        "years" => years_demo(&pax_path, &registry),
         "pushdown" => pushdown_demo(&pax_path),
         "pax" => match args.get(2) {
             Some(columns) => pax_only(&pax_path, schema.columns.len(), columns, args.get(3)),
@@ -373,6 +375,30 @@ fn like_demo(
         rows += chunk.active_count;
     }
     println!("{rows} rows where {column} LIKE '{pattern}' in {:.3}s", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+// Scan(l_shipdate) -> Project(extract_year) -> HashAggregate(group by year, count(*)).
+fn years_demo(pax_path: &str, registry: &Registry) -> Result<(), String> {
+    let start = Instant::now();
+    let scan = Scan::new(Box::new(PaxFile::open(pax_path)?), vec![10], Vec::new());
+    let year = registry.call("extract_year", vec![Expr::Column(0)], &[DataType::Date])?;
+    let project = Project::new(Box::new(scan), vec![year]);
+    let mut plan = HashAggregate::new(Box::new(project), vec![0], vec![AggFunc::Count]);
+    let mut lines = Vec::new();
+    while let Some(chunk) = plan.next()? {
+        // HashAggregate's chunks have no selection, so rows 0..active_count are all live.
+        let (year, count) = (chunk.columns[0].to_flat(), chunk.columns[1].to_flat());
+        for row in 0..chunk.active_count {
+            lines.push(format!("{} | {}", year.data.format(row), count.data.format(row)));
+        }
+    }
+    lines.sort();
+    println!("year | count");
+    for line in &lines {
+        println!("{line}");
+    }
+    println!("{} rows in {:.3}s", lines.len(), start.elapsed().as_secs_f64());
     Ok(())
 }
 
