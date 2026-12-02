@@ -18,6 +18,9 @@ use crate::exec::exec::{
     AggFunc, Bitmap, ColumnRange, Expr, Filter, HashAggregate, Limit, Operator, Project, Scalar,
     Scan, Sum, TableSource, Vector, VectorData,
 };
+use crate::exec::kernels::{
+    select_lt_bitmap, select_lt_bitmap_avx2, select_lt_branching, select_lt_branchless,
+};
 use crate::exec::registry::Registry;
 use crate::storage::csv::{CsvTable, load_csv, parse_date};
 use crate::storage::pax::{self, PaxFile};
@@ -40,6 +43,8 @@ const Q1_COLUMNS: [usize; 7] = [4, 5, 6, 7, 8, 9, 10];
 // `olap like <col> <pat>` count lineitem rows WHERE <col> LIKE <pat>, e.g. l_shipmode '%AIR'
 // `olap years`            SELECT extract_year(l_shipdate), count(*) FROM lineitem GROUP BY 1
 // `olap pushdown`         how many row groups a filter on l_orderkey skips
+// `olap kernels <k> [pct]` time filter kernel k (branching, branchless, bitmap, bitmap_avx2) at 1%..99%
+//                         selectivity, or only at pct (what perf stat should measure)
 // `olap pax 8,9 [runs]`   only scan those columns, so perf measures one workload
 //                         instead of the whole program (see docs/profiling.md)
 // Everything except `olap` and `olap load` needs the PAX file to exist already.
@@ -65,11 +70,17 @@ fn main() {
             None => Err("usage: olap limit <n>".to_string()),
         },
         "like" => match (args.get(2), args.get(3)) {
-            (Some(column), Some(pattern)) => like_demo(&pax_path, schema, &registry, column, pattern),
+            (Some(column), Some(pattern)) => {
+                like_demo(&pax_path, schema, &registry, column, pattern)
+            }
             _ => Err("usage: olap like <column> <pattern>".to_string()),
         },
         "years" => years_demo(&pax_path, &registry),
         "pushdown" => pushdown_demo(&pax_path),
+        "kernels" => match args.get(2) {
+            Some(kernel) => kernels_benchmark(kernel, args.get(3)),
+            None => Err("usage: olap kernels <branching|branchless|bitmap|bitmap_avx2> [pct]".to_string()),
+        },
         "pax" => match args.get(2) {
             Some(columns) => pax_only(&pax_path, schema.columns.len(), columns, args.get(3)),
             None => Err("usage: olap pax 8,9 [runs]".to_string()),
@@ -374,7 +385,10 @@ fn like_demo(
     while let Some(chunk) = plan.next()? {
         rows += chunk.active_count;
     }
-    println!("{rows} rows where {column} LIKE '{pattern}' in {:.3}s", start.elapsed().as_secs_f64());
+    println!(
+        "{rows} rows where {column} LIKE '{pattern}' in {:.3}s",
+        start.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -390,7 +404,11 @@ fn years_demo(pax_path: &str, registry: &Registry) -> Result<(), String> {
         // HashAggregate's chunks have no selection, so rows 0..active_count are all live.
         let (year, count) = (chunk.columns[0].to_flat(), chunk.columns[1].to_flat());
         for row in 0..chunk.active_count {
-            lines.push(format!("{} | {}", year.data.format(row), count.data.format(row)));
+            lines.push(format!(
+                "{} | {}",
+                year.data.format(row),
+                count.data.format(row)
+            ));
         }
     }
     lines.sort();
@@ -398,7 +416,11 @@ fn years_demo(pax_path: &str, registry: &Registry) -> Result<(), String> {
     for line in &lines {
         println!("{line}");
     }
-    println!("{} rows in {:.3}s", lines.len(), start.elapsed().as_secs_f64());
+    println!(
+        "{} rows in {:.3}s",
+        lines.len(),
+        start.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -444,6 +466,60 @@ fn limit_demo(pax_path: &str, schema: &TableSchema, n: &str) -> Result<(), Strin
         rows += chunk.active_count;
     }
     println!("{rows} rows in {:.3}s", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+// Times one select_lt kernel on one row group of random values in 0..100, so bound = pct
+// keeps about pct% of the rows. No file is read: this measures the kernel alone.
+fn kernels_benchmark(name: &str, pct: Option<&String>) -> Result<(), String> {
+    let pcts: Vec<i32> = match pct {
+        Some(p) => vec![p.parse().map_err(|_| format!("pct must be a number, got {p}"))?],
+        None => vec![1, 5, 10, 25, 50, 75, 90, 95, 99],
+    };
+    let n = 65_536; // one row group: what apply_range sees, and every index fits in a u16
+    let values = bench::random_values(n, 42);
+
+    // The bitmap kernels write Vec<u64> words, not Vec<u16> indices, so they have their own loop.
+    if name == "bitmap" || name == "bitmap_avx2" {
+        let avx2 = name == "bitmap_avx2";
+        if avx2 && !is_x86_feature_detected!("avx2") {
+            return Err("this CPU has no AVX2".to_string());
+        }
+        let mut words = Vec::with_capacity(n / 64);
+        for pct in pcts {
+            bench::measure(&format!("{name} {pct}%"), 2000, n, (n * 4) as u64, || {
+                words.clear();
+                if avx2 {
+                    // SAFETY: AVX2 support was checked above.
+                    unsafe { select_lt_bitmap_avx2(&values, pct, &mut words) }
+                } else {
+                    select_lt_bitmap(&values, pct, &mut words);
+                }
+                black_box(&words); // counts as a read, so the compiler can't delete the work
+            });
+            // Counted after timing: words still holds the last run's bitmap.
+            let kept: u32 = words.iter().map(|w| w.count_ones()).sum();
+            println!("  kept {:.1}% of rows", kept as f64 * 100.0 / n as f64);
+        }
+        return Ok(());
+    }
+
+    // A function pointer: either kernel fits, since both have this signature.
+    let kernel: fn(&[i32], i32, &mut Vec<u16>) = match name {
+        "branching" => select_lt_branching,
+        "branchless" => select_lt_branchless,
+        other => return Err(format!("unknown kernel {other}")),
+    };
+    let mut out = Vec::with_capacity(n); // reused, so runs time the kernel and not malloc
+    for pct in pcts {
+        // 2000 runs: each pct runs for 50+ ms, long enough for a steady clock speed
+        let kept = bench::measure(&format!("{name} {pct}%"), 2000, n, (n * 4) as u64, || {
+            out.clear(); // keeps the capacity
+            kernel(&values, pct, &mut out);
+            out.len()
+        });
+        println!("  kept {:.1}% of rows", kept as f64 * 100.0 / n as f64);
+    }
     Ok(())
 }
 

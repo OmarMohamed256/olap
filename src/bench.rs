@@ -35,3 +35,16 @@ pub fn measure<T, F: FnMut() -> T>(
     );
     result.unwrap() // runs > 0, so at least one value was stored
 }
+
+// xorshift64: a tiny pseudo-random generator, good enough for benchmark data.
+pub fn random_values(n: usize, seed: u64) -> Vec<i32> {
+    let mut x = seed; // must not be 0
+    (0..n)
+        .map(|_| {
+            x ^= x << 13; // ^= is XOR-assign; the closure changes the captured x
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % 100) as i32
+        })
+        .collect()
+}
