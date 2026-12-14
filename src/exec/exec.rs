@@ -1,12 +1,12 @@
 use crate::{catalog::DataType, exec::registry::Kernel};
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::{
     borrow::Cow,
     cmp::{Ordering, min},
     collections::HashMap,
     ops::{Bound, RangeBounds},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicUsize},
 };
-
 pub const VECTOR_SIZE: usize = 2048;
 // Validity of a Vector: bit i = 1 means value i is present, 0 means NULL.
 #[derive(Clone, Debug, PartialEq)]
@@ -484,7 +484,7 @@ pub struct Scan {
     // returned, so a Filter above must check them.
     pushed_filters: Vec<ColumnRange>,
     current: Vec<Datum>, // the loaded row group: one Datum per entry of columns (up to 65,536 rows); empty before the first load
-    curret_rg: usize,    // next rg to load
+    next_rg: Arc<AtomicUsize>, // next rg to load
     position: usize,     // row in the loaded group to hand out next
     current_rows: usize, // how many rows the loaded group has
     skipped_groups: usize, // groups pushed_filters ruled out, never read
@@ -505,7 +505,7 @@ impl Scan {
             columns,
             pushed_filters,
             current: Vec::new(),
-            curret_rg: 0,
+            next_rg: Arc::new(AtomicUsize::new(0)),
             position: 0,
             current_rows: 0,
             skipped_groups: 0,
@@ -538,34 +538,41 @@ impl Scan {
         self.predicates = predicates;
         self
     }
+
+    pub fn with_morsels(mut self, next_rg: Arc<AtomicUsize>) -> Self {
+        self.next_rg = next_rg;
+        self
+    }
 }
 // Scan(Table) : Dataflow
 // The Scan operator retrieves data vector-at-a-time from the table source
 impl Operator for Scan {
     fn next(&mut self) -> Result<Option<DataChunk>, String> {
         // Load the next row group until one has rows left (or none remain).
+
         while self.position == self.current_rows {
-            if self.curret_rg == self.source.num_row_groups() {
+            let group = self.next_rg.fetch_add(1, AtomicOrdering::Relaxed);
+
+            if group >= self.source.num_row_groups() {
                 return Ok(None); // every group has been read
             }
-            // A skipped group changes nothing but curret_rg: position == current_rows still
+            // A skipped group changes nothing but next_rg: position == current_rows still
             // holds, so the loop moves on instead of handing out the old group's rows again.
-            let may_match = self.source.may_match(self.curret_rg, &self.pushed_filters);
+            let may_match = self.source.may_match(group, &self.pushed_filters);
             if may_match {
                 if self.predicates.is_empty() {
-                    self.current = self.source.read_row_group(self.curret_rg, &self.columns)?;
-                    self.current_rows = self.source.row_group_num_rows(self.curret_rg); // same group as the read
+                    self.current = self.source.read_row_group(group, &self.columns)?;
+                    self.current_rows = self.source.row_group_num_rows(group); // same group as the read
                     // Vectors that don't match the source's own row count are a source bug: say so here,
                     // not later as a confusing take_range panic.
                     debug_assert!(
                         self.current.iter().all(|v| v.len() == self.current_rows),
                         "row group {} returned Vectors that don't have {} rows",
-                        self.curret_rg,
+                        group,
                         self.current_rows
                     );
                     self.position = 0; // a new group starts at its first row
                 } else {
-                    let rg = self.curret_rg;
                     let table_cols: Vec<usize> = self
                         .filter_positions
                         .iter()
@@ -574,11 +581,11 @@ impl Operator for Scan {
 
                     let filter_vecs: Vec<Vector> = self
                         .source
-                        .read_row_group(rg, &table_cols)?
+                        .read_row_group(group, &table_cols)?
                         .into_iter()
                         .map(Datum::flatten)
                         .collect();
-                    debug_assert!(self.source.row_group_num_rows(rg) <= 65_536);
+                    debug_assert!(self.source.row_group_num_rows(group) <= 65_536);
 
                     let mut sel = None;
                     apply_predicates(&filter_vecs, &self.local_predicates, &mut sel)?;
@@ -595,7 +602,7 @@ impl Operator for Scan {
                                 Some(i) => dense.push(filter_vecs[i].take_rows(&rows)),
                                 None => {
                                     dense.push(self.source.read_rows(
-                                        rg,
+                                        group,
                                         self.columns[p],
                                         &rows,
                                     )?);
@@ -610,7 +617,6 @@ impl Operator for Scan {
             } else {
                 self.skipped_groups += 1;
             }
-            self.curret_rg += 1;
         }
         // Hand out the next piece: up to VECTOR_SIZE rows from position.
         let count = std::cmp::min(VECTOR_SIZE, self.current_rows - self.position);
@@ -1381,4 +1387,68 @@ fn apply_predicates(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::pax::PaxFile;
+
+    // Two Scans share one counter, so together they read every row group exactly once.
+    #[test]
+    fn shared_counter_splits_row_groups() {
+        let path = "data/sf0.1/lineitem.pax";
+        let total: usize = {
+            let file = PaxFile::open(path).unwrap();
+            (0..file.num_row_groups())
+                .map(|g| file.row_group_num_rows(g))
+                .sum()
+        };
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut a = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new())
+            .with_morsels(counter.clone());
+        let mut b = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new())
+            .with_morsels(counter.clone());
+
+        // Take turns until both are done.
+        let (mut rows_a, mut rows_b) = (0, 0);
+        let (mut a_done, mut b_done) = (false, false);
+        while !a_done || !b_done {
+            if !a_done {
+                match a.next().unwrap() {
+                    Some(chunk) => rows_a += chunk.active_count,
+                    None => a_done = true,
+                }
+            }
+            if !b_done {
+                match b.next().unwrap() {
+                    Some(chunk) => rows_b += chunk.active_count,
+                    None => b_done = true,
+                }
+            }
+        }
+
+        assert_eq!(rows_a + rows_b, total);
+        assert!(rows_a > 0);
+        assert!(rows_b > 0);
+    }
+
+    // Scan::new gives each Scan its own counter, so two Scans without with_morsels
+    // each read the whole file.
+    #[test]
+    fn private_counters_read_everything() {
+        let path = "data/sf0.1/lineitem.pax";
+        let mut a = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new());
+        let mut b = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new());
+        let (mut rows_a, mut rows_b) = (0, 0);
+        while let Some(chunk) = a.next().unwrap() {
+            rows_a += chunk.active_count;
+        }
+        while let Some(chunk) = b.next().unwrap() {
+            rows_b += chunk.active_count;
+        }
+        assert_eq!(rows_a, rows_b);
+        assert!(rows_a > 0);
+    }
 }
