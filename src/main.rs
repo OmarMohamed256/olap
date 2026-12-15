@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::hint::black_box;
 use std::ops::Bound;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
 use sqlparser::ast::{LimitClause, SelectItem, SetExpr, Statement, TableFactor};
@@ -65,6 +67,7 @@ fn main() {
         "scans" => scan_benchmarks(&csv_path, &pax_path, schema),
         "q6" => q6_benchmark(&pax_path, args.get(2), schema, &registry),
         "q1" => q1(&pax_path, schema, &registry),
+        "q1par" => q1par(&pax_path, schema, &registry, args.get(2)),
         "limit" => match args.get(2) {
             Some(n) => limit_demo(&pax_path, schema, n),
             None => Err("usage: olap limit <n>".to_string()),
@@ -79,7 +82,9 @@ fn main() {
         "pushdown" => pushdown_demo(&pax_path),
         "kernels" => match args.get(2) {
             Some(kernel) => kernels_benchmark(kernel, args.get(3)),
-            None => Err("usage: olap kernels <branching|branchless|bitmap|bitmap_avx2> [pct]".to_string()),
+            None => Err(
+                "usage: olap kernels <branching|branchless|bitmap|bitmap_avx2> [pct]".to_string(),
+            ),
         },
         "pax" => match args.get(2) {
             Some(columns) => pax_only(&pax_path, schema.columns.len(), columns, args.get(3)),
@@ -249,12 +254,14 @@ fn q1_plan(
     pax_path: &str,
     schema: &TableSchema,
     registry: &Registry,
+    next_rg: Arc<AtomicUsize>,
 ) -> Result<HashAggregate, String> {
     let scan = Scan::new(
         Box::new(PaxFile::open(pax_path)?),
         Q1_COLUMNS.to_vec(),
         Vec::new(),
-    );
+    )
+    .with_morsels(next_rg);
 
     // Types of Project's input columns, in Q1_COLUMNS order, for registry.call.
     let types: Vec<DataType> = Q1_COLUMNS.iter().map(|&c| schema.columns[c].ty).collect();
@@ -322,7 +329,7 @@ fn q1_plan(
 // Runs Q1 once and prints its rows in ORDER BY l_returnflag, l_linestatus.
 fn q1(pax_path: &str, schema: &TableSchema, registry: &Registry) -> Result<(), String> {
     let start = Instant::now();
-    let mut plan = q1_plan(pax_path, schema, registry)?;
+    let mut plan = q1_plan(pax_path, schema, registry, Arc::new(AtomicUsize::new(0)))?;
     let mut lines = Vec::new();
     while let Some(chunk) = plan.next()? {
         // HashAggregate's chunks have no selection, so rows 0..active_count are all live.
@@ -354,7 +361,55 @@ fn q1(pax_path: &str, schema: &TableSchema, registry: &Registry) -> Result<(), S
     println!("{} rows in {:.3}s", lines.len(), elapsed.as_secs_f64());
     Ok(())
 }
+fn q1par(
+    pax_path: &str,
+    schema: &TableSchema,
+    registry: &Registry,
+    threads: Option<&String>,
+) -> Result<(), String> {
+    let threads: usize = match threads {
+        Some(n) => n
+            .parse()
+            .map_err(|_| format!("threads must be a number, got {n}"))?,
+        None => 1,
+    };
+    let next_rg = Arc::new(AtomicUsize::new(0));
 
+    let partials: Vec<HashAggregate> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let next_rg = next_rg.clone(); // each worker gets its own pointer to the one counter
+                s.spawn(move || -> Result<HashAggregate, String> {
+                    let mut aggregate = q1_plan(pax_path, schema, registry, next_rg)?;
+                    aggregate.build()?;
+                    Ok(aggregate)
+                })
+            })
+            .collect(); // start ALL workers before waiting on any
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Result<_, _>>()
+    })?;
+
+    // Checkpoint: each worker's partial table, then the total over all of them.
+    let mut total = 0;
+    for (i, mut partial) in partials.into_iter().enumerate() {
+        let (mut groups, mut rows) = (0, 0);
+        while let Some(chunk) = partial.next()? {
+            groups += chunk.active_count;
+            let col = chunk.columns.last().unwrap().to_flat(); // count_order is the last column
+            let VectorData::Int64(counts) = &col.data else {
+                return Err("count_order should be Int64".to_string());
+            };
+            rows += counts[..chunk.active_count].iter().sum::<i64>();
+        }
+        println!("worker {i}: {groups} groups, {rows} rows");
+        total += rows;
+    }
+    println!("total: {total} rows (expect 591856)");
+    Ok(())
+}
 // SELECT * FROM lineitem LIMIT n, as a plan: Scan over every column -> Limit(n).
 // Prints the rows only when n <= 20; always prints how many came out and how long it took.
 // Scan(column) -> Filter(column LIKE pattern), then counts the rows that pass.
@@ -473,7 +528,10 @@ fn limit_demo(pax_path: &str, schema: &TableSchema, n: &str) -> Result<(), Strin
 // keeps about pct% of the rows. No file is read: this measures the kernel alone.
 fn kernels_benchmark(name: &str, pct: Option<&String>) -> Result<(), String> {
     let pcts: Vec<i32> = match pct {
-        Some(p) => vec![p.parse().map_err(|_| format!("pct must be a number, got {p}"))?],
+        Some(p) => vec![
+            p.parse()
+                .map_err(|_| format!("pct must be a number, got {p}"))?,
+        ],
         None => vec![1, 5, 10, 25, 50, 75, 90, 95, 99],
     };
     let n = 65_536; // one row group: what apply_range sees, and every index fits in a u16

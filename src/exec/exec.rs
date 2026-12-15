@@ -455,11 +455,11 @@ pub struct DataChunk {
     pub selection: Option<Vec<u16>>,
 }
 
-pub trait Operator {
+pub trait Operator: Send {
     fn next(&mut self) -> Result<Option<DataChunk>, String>;
 }
 
-pub trait TableSource {
+pub trait TableSource: Send {
     fn num_row_groups(&self) -> usize;
     fn row_group_num_rows(&self, rg: usize) -> usize;
     fn read_row_group(&self, rg: usize, columns: &[usize]) -> Result<Vec<Datum>, String>;
