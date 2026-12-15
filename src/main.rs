@@ -27,7 +27,10 @@ use crate::exec::registry::Registry;
 use crate::storage::csv::{CsvTable, load_csv, parse_date};
 use crate::storage::pax::{self, PaxFile};
 
-const DATA_DIR: &str = "data/sf0.1";
+// Where the tables are. SF1: `OLAP_DATA=data/sf1 olap q1`.
+fn data_dir() -> String {
+    std::env::var("OLAP_DATA").unwrap_or("data/sf0.1".to_string())
+}
 
 // l_quantity, l_extendedprice, l_discount, l_shipdate
 const Q6_COLUMNS: [usize; 4] = [4, 5, 6, 10];
@@ -41,6 +44,8 @@ const Q1_COLUMNS: [usize; 7] = [4, 5, 6, 7, 8, 9, 10];
 // `olap scans`            CSV vs PAX scan benchmarks
 // `olap q6 [runs]`        time TPC-H Q6 and print its answer
 // `olap q1`               run TPC-H Q1 once and print its 4 rows
+// `olap q1par [threads]`  the same on that many threads (default 1)
+// `olap q1scale`          time Q1 on 1 to 28 threads and print the speedups
 // `olap limit <n>`        Scan -> Limit(n) over all of lineitem; prints rows when n <= 20
 // `olap like <col> <pat>` count lineitem rows WHERE <col> LIKE <pat>, e.g. l_shipmode '%AIR'
 // `olap years`            SELECT extract_year(l_shipdate), count(*) FROM lineitem GROUP BY 1
@@ -54,8 +59,8 @@ fn main() {
     let catalog = Catalog::tpch();
     let registry = Registry::new();
     let schema = catalog.get("lineitem").unwrap();
-    let csv_path = format!("{DATA_DIR}/lineitem.csv");
-    let pax_path = format!("{DATA_DIR}/lineitem.pax");
+    let csv_path = format!("{}/lineitem.csv", data_dir());
+    let pax_path = format!("{}/lineitem.pax", data_dir());
 
     let args: Vec<String> = std::env::args().collect();
     let command = args.get(1).map(String::as_str).unwrap_or("all");
@@ -68,6 +73,7 @@ fn main() {
         "q6" => q6_benchmark(&pax_path, args.get(2), schema, &registry),
         "q1" => q1(&pax_path, schema, &registry),
         "q1par" => q1par(&pax_path, schema, &registry, args.get(2)),
+        "q1scale" => q1scale(&pax_path, schema, &registry),
         "limit" => match args.get(2) {
             Some(n) => limit_demo(&pax_path, schema, n),
             None => Err("usage: olap limit <n>".to_string()),
@@ -118,7 +124,7 @@ fn load(csv_path: &str, pax_path: &str, schema: &TableSchema) -> Result<(), Stri
     pax::write(pax_path, schema, &columns).map_err(|e| format!("write failed: {e}"))?;
     println!("write pax: {:?}", start.elapsed());
 
-    let parquet_path = format!("{DATA_DIR}/lineitem.parquet");
+    let parquet_path = format!("{}/lineitem.parquet", data_dir());
     for path in [csv_path, parquet_path.as_str(), pax_path] {
         let bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         println!("{path}: {:.1} MB", bytes as f64 / 1e6);
@@ -378,6 +384,16 @@ fn q1par(
         None => 1,
     };
     let start = Instant::now();
+    let mut merged = q1_parallel(&pax_path, schema, &registry, threads)?;
+    print_q1(&mut merged, start)
+}
+
+fn q1_parallel(
+    pax_path: &str,
+    schema: &TableSchema,
+    registry: &Registry,
+    threads: usize,
+) -> Result<HashAggregate, String> {
     let next_rg = Arc::new(AtomicUsize::new(0));
 
     let partials: Vec<HashAggregate> = std::thread::scope(|s| {
@@ -403,8 +419,33 @@ fn q1par(
     for partial in partials {
         merged.merge(partial)?;
     }
-    print_q1(&mut merged, start)
+    Ok(merged)
 }
+
+// Times Q1 on 1 to 28 threads (this CPU has 28). Speedup = 1-thread median / this median.
+fn q1scale(pax_path: &str, schema: &TableSchema, registry: &Registry) -> Result<(), String> {
+    println!("threads | median ms | speedup");
+    let mut base = 0.0;
+    for threads in 1..=28 {
+        q1_parallel(pax_path, schema, registry, threads)?; // warm-up, not timed
+
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = Instant::now();
+            q1_parallel(pax_path, schema, registry, threads)?;
+            times.push(start.elapsed());
+        }
+        times.sort();
+        let median = times[times.len() / 2].as_secs_f64() * 1000.0;
+
+        if threads == 1 {
+            base = median;
+        }
+        println!("{threads} | {median:.1} | {:.2}x", base / median);
+    }
+    Ok(())
+}
+
 // SELECT * FROM lineitem LIMIT n, as a plan: Scan over every column -> Limit(n).
 // Prints the rows only when n <= 20; always prints how many came out and how long it took.
 // Scan(column) -> Filter(column LIKE pattern), then counts the rows that pass.
@@ -648,7 +689,7 @@ fn run(
 
     let columns = tables
         .entry(table_name.clone())
-        .or_insert_with(|| load_csv(&format!("{DATA_DIR}/{table_name}.csv"), schema));
+        .or_insert_with(|| load_csv(&format!("{}/{table_name}.csv", data_dir()), schema));
 
     let num_rows = columns[0].len();
     let limit = limit.unwrap_or(num_rows).min(num_rows);
