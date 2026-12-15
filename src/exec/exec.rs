@@ -1251,6 +1251,99 @@ impl HashAggregate {
                 }
             }
         }
+        self.built = true;
+        Ok(())
+    }
+    pub fn merge(&mut self, other: HashAggregate) -> Result<(), String> {
+        if other.groups.is_empty() {
+            return Ok(());
+        }
+        if self.group_keys.is_empty() {
+            // then we can use other group keys directly
+            for col in &other.group_keys {
+                self.group_keys.push(VectorData::new(col.data_type()));
+            }
+        }
+
+        let mut map = vec![0; other.groups.len()];
+        // Pass A
+        // keys is encoded byte and og is the id
+        for (key, og) in other.groups {
+            map[og] = match self.groups.get(&key) {
+                Some(&g) => g,
+                None => {
+                    let g = self.groups.len();
+                    self.groups.insert(key, g);
+
+                    for i in 0..self.group_by.len() {
+                        push_value(&mut self.group_keys[i], &other.group_keys[i], og)?;
+                        self.key_validity[i].push(other.key_validity[i][og]);
+                    }
+                    g
+                }
+            }
+        }
+
+        let n = self.groups.len();
+        for acc in &mut self.accs {
+            match acc {
+                Accumulator::Sum { sums, counts, .. } => {
+                    sums.resize(n, 0.0);
+                    counts.resize(n, 0);
+                }
+                Accumulator::Avg { sums, counts, .. } => {
+                    sums.resize(n, 0.0);
+                    counts.resize(n, 0);
+                }
+                Accumulator::Count { counts } => {
+                    counts.resize(n, 0);
+                }
+            }
+        }
+
+        // Pass B
+        for (acc, other_acc) in self.accs.iter_mut().zip(&other.accs) {
+            match (acc, other_acc) {
+                (
+                    Accumulator::Sum { sums, counts, .. },
+                    Accumulator::Sum {
+                        sums: other_sums,
+                        counts: other_counts,
+                        ..
+                    },
+                ) => {
+                    for og in 0..map.len() {
+                        counts[map[og]] += other_counts[og];
+                        sums[map[og]] += other_sums[og];
+                    }
+                }
+                (
+                    Accumulator::Avg { sums, counts, .. },
+                    Accumulator::Avg {
+                        sums: other_sums,
+                        counts: other_counts,
+                        ..
+                    },
+                ) => {
+                    for og in 0..map.len() {
+                        counts[map[og]] += other_counts[og];
+                        sums[map[og]] += other_sums[og];
+                    }
+                }
+                (
+                    Accumulator::Count { counts },
+                    Accumulator::Count {
+                        counts: other_counts,
+                    },
+                ) => {
+                    for og in 0..map.len() {
+                        counts[map[og]] += other_counts[og];
+                    }
+                }
+                _ => return Err("accumulators don't line up".to_string()),
+            }
+        }
+
         Ok(())
     }
     pub fn emit(&mut self) -> Result<Option<DataChunk>, String> {
@@ -1319,7 +1412,6 @@ impl Operator for HashAggregate {
     fn next(&mut self) -> Result<Option<DataChunk>, String> {
         if !self.built {
             self.build()?; // drain the child: pass A + pass B on every chunk
-            self.built = true;
         }
         self.emit() // the next 2048 groups, or Ok(None)
     }
@@ -1450,5 +1542,61 @@ mod tests {
         }
         assert_eq!(rows_a, rows_b);
         assert!(rows_a > 0);
+    }
+
+    // b has a NULL key that a never saw: it must become a's group 1 and stay NULL.
+    #[test]
+    fn merge_adds_a_new_null_key() {
+        let path = "data/sf0.1/lineitem.pax";
+        let scan = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new());
+        let mut a = HashAggregate::new(Box::new(scan), vec![0], Vec::new());
+        a.groups = HashMap::from([(vec![1, 9], 0)]);
+        a.group_keys = vec![VectorData::Int64(vec![9])];
+        a.key_validity = vec![vec![true]];
+        a.accs = vec![Accumulator::Count { counts: vec![4] }];
+
+        let scan = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new());
+        let mut b = HashAggregate::new(Box::new(scan), vec![0], Vec::new());
+        b.groups = HashMap::from([(vec![0], 0), (vec![1, 9], 1)]);
+        b.group_keys = vec![VectorData::Int64(vec![0, 9])]; // 0 is the NULL's placeholder
+        b.key_validity = vec![vec![false, true]];
+        b.accs = vec![Accumulator::Count { counts: vec![7, 2] }];
+
+        a.merge(b).unwrap();
+
+        assert_eq!(a.group_keys, vec![VectorData::Int64(vec![9, 0])]);
+        assert_eq!(a.key_validity, vec![vec![true, false]]);
+        let Accumulator::Count { counts } = &a.accs[0] else {
+            panic!()
+        };
+        assert_eq!(counts, &vec![6, 7]);
+    }
+
+    // A worker that got no row groups: merging into it copies b, and merging it changes nothing.
+    #[test]
+    fn merge_with_empty_tables() {
+        let path = "data/sf0.1/lineitem.pax";
+        let scan = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new());
+        let mut a = HashAggregate::new(Box::new(scan), vec![0], vec![AggFunc::Count]);
+
+        let scan = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new());
+        let mut b = HashAggregate::new(Box::new(scan), vec![0], vec![AggFunc::Count]);
+        b.groups = HashMap::from([(vec![1, 9], 0)]);
+        b.group_keys = vec![VectorData::Int64(vec![9])];
+        b.key_validity = vec![vec![true]];
+        b.accs = vec![Accumulator::Count { counts: vec![4] }];
+
+        let scan = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new());
+        let empty = HashAggregate::new(Box::new(scan), vec![0], vec![AggFunc::Count]);
+
+        a.merge(b).unwrap();
+        a.merge(empty).unwrap();
+
+        assert_eq!(a.group_keys, vec![VectorData::Int64(vec![9])]);
+        assert_eq!(a.key_validity, vec![vec![true]]);
+        let Accumulator::Count { counts } = &a.accs[0] else {
+            panic!()
+        };
+        assert_eq!(counts, &vec![4]);
     }
 }

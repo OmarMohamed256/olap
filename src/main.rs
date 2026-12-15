@@ -330,6 +330,10 @@ fn q1_plan(
 fn q1(pax_path: &str, schema: &TableSchema, registry: &Registry) -> Result<(), String> {
     let start = Instant::now();
     let mut plan = q1_plan(pax_path, schema, registry, Arc::new(AtomicUsize::new(0)))?;
+    print_q1(&mut plan, start)
+}
+// Pulls every row out of a Q1 aggregate, sorts them and prints them with the time since `start`.
+fn print_q1(plan: &mut HashAggregate, start: Instant) -> Result<(), String> {
     let mut lines = Vec::new();
     while let Some(chunk) = plan.next()? {
         // HashAggregate's chunks have no selection, so rows 0..active_count are all live.
@@ -373,6 +377,7 @@ fn q1par(
             .map_err(|_| format!("threads must be a number, got {n}"))?,
         None => 1,
     };
+    let start = Instant::now();
     let next_rg = Arc::new(AtomicUsize::new(0));
 
     let partials: Vec<HashAggregate> = std::thread::scope(|s| {
@@ -392,23 +397,13 @@ fn q1par(
             .collect::<Result<_, _>>()
     })?;
 
-    // Checkpoint: each worker's partial table, then the total over all of them.
-    let mut total = 0;
-    for (i, mut partial) in partials.into_iter().enumerate() {
-        let (mut groups, mut rows) = (0, 0);
-        while let Some(chunk) = partial.next()? {
-            groups += chunk.active_count;
-            let col = chunk.columns.last().unwrap().to_flat(); // count_order is the last column
-            let VectorData::Int64(counts) = &col.data else {
-                return Err("count_order should be Int64".to_string());
-            };
-            rows += counts[..chunk.active_count].iter().sum::<i64>();
-        }
-        println!("worker {i}: {groups} groups, {rows} rows");
-        total += rows;
+    // Pipeline 2, on this thread: fold every partial table into the first one, then print it.
+    let mut partials = partials.into_iter();
+    let mut merged = partials.next().ok_or("need at least 1 thread")?;
+    for partial in partials {
+        merged.merge(partial)?;
     }
-    println!("total: {total} rows (expect 591856)");
-    Ok(())
+    print_q1(&mut merged, start)
 }
 // SELECT * FROM lineitem LIMIT n, as a plan: Scan over every column -> Limit(n).
 // Prints the rows only when n <= 20; always prints how many came out and how long it took.
