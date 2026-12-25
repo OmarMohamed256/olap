@@ -1488,6 +1488,10 @@ mod tests {
 
     // Two Scans share one counter, so together they read every row group exactly once.
     #[test]
+    #[cfg_attr(
+        not(has_data),
+        ignore = "needs data/sf0.1/lineitem.pax: run scripts/gen_tpch.sh 0.1, then cargo run --release -- load"
+    )]
     fn shared_counter_splits_row_groups() {
         let path = "data/sf0.1/lineitem.pax";
         let total: usize = {
@@ -1529,6 +1533,10 @@ mod tests {
     // Scan::new gives each Scan its own counter, so two Scans without with_morsels
     // each read the whole file.
     #[test]
+    #[cfg_attr(
+        not(has_data),
+        ignore = "needs data/sf0.1/lineitem.pax: run scripts/gen_tpch.sh 0.1, then cargo run --release -- load"
+    )]
     fn private_counters_read_everything() {
         let path = "data/sf0.1/lineitem.pax";
         let mut a = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new());
@@ -1546,6 +1554,10 @@ mod tests {
 
     // b has a NULL key that a never saw: it must become a's group 1 and stay NULL.
     #[test]
+    #[cfg_attr(
+        not(has_data),
+        ignore = "needs data/sf0.1/lineitem.pax: run scripts/gen_tpch.sh 0.1, then cargo run --release -- load"
+    )]
     fn merge_adds_a_new_null_key() {
         let path = "data/sf0.1/lineitem.pax";
         let scan = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new());
@@ -1574,6 +1586,10 @@ mod tests {
 
     // A worker that got no row groups: merging into it copies b, and merging it changes nothing.
     #[test]
+    #[cfg_attr(
+        not(has_data),
+        ignore = "needs data/sf0.1/lineitem.pax: run scripts/gen_tpch.sh 0.1, then cargo run --release -- load"
+    )]
     fn merge_with_empty_tables() {
         let path = "data/sf0.1/lineitem.pax";
         let scan = Scan::new(Box::new(PaxFile::open(path).unwrap()), vec![0], Vec::new());
