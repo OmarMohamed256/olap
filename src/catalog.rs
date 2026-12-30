@@ -57,6 +57,35 @@ impl Catalog {
             ],
         );
 
+        catalog.add_table(
+            "customer",
+            &[
+                ("c_custkey", Int64),
+                ("c_name", Varchar),
+                ("c_address", Varchar),
+                ("c_nationkey", Int64),
+                ("c_phone", Varchar),
+                ("c_acctbal", Float64),
+                ("c_mktsegment", Varchar),
+                ("c_comment", Varchar),
+            ],
+        );
+
+        catalog.add_table(
+            "orders",
+            &[
+                ("o_orderkey", Int64),
+                ("o_custkey", Int64),
+                ("o_orderstatus", Varchar),
+                ("o_totalprice", Float64),
+                ("o_orderdate", Date),
+                ("o_orderpriority", Varchar),
+                ("o_clerk", Varchar),
+                ("o_shippriority", Int64),
+                ("o_comment", Varchar),
+            ],
+        );
+
         catalog
     }
 

@@ -1103,7 +1103,7 @@ fn encode_key(columns: &[Cow<'_, Vector>], group_by: &[usize], row: usize, out: 
 }
 // Appends src's value at row to the end of dst (one group's key value).
 // A NULL row copies whatever placeholder its slot holds; key_validity marks it NULL.
-fn push_value(dst: &mut VectorData, src: &VectorData, row: usize) -> Result<(), String> {
+pub fn push_value(dst: &mut VectorData, src: &VectorData, row: usize) -> Result<(), String> {
     match (dst, src) {
         (VectorData::Int64(d), VectorData::Int64(s)) => d.push(s[row]),
         (VectorData::Float64(d), VectorData::Float64(s)) => d.push(s[row]),

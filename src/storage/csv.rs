@@ -38,7 +38,8 @@ pub fn load_csv(path: &str, schema: &TableSchema) -> Vec<VectorData> {
     for line in lines {
         let line = line.unwrap();
         for (column, field) in columns.iter_mut().zip(line.split('|')) {
-            push_field(column, field);
+            // Some fields are quoted, e.g. "Customer#000000001"; the quotes are not data.
+            push_field(column, field.trim_matches('"'));
         }
     }
 

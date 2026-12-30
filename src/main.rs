@@ -20,6 +20,7 @@ use crate::exec::exec::{
     AggFunc, Bitmap, ColumnRange, Expr, Filter, HashAggregate, Limit, Operator, Project, Scalar,
     Scan, Sum, TableSource, Vector, VectorData,
 };
+use crate::exec::join::HashJoin;
 use crate::exec::kernels::{
     select_lt_bitmap, select_lt_bitmap_avx2, select_lt_branching, select_lt_branchless,
 };
@@ -40,12 +41,14 @@ const Q6_COLUMNS: [usize; 4] = [4, 5, 6, 10];
 const Q1_COLUMNS: [usize; 7] = [4, 5, 6, 7, 8, 9, 10];
 
 // `olap`                  load, then the scan benchmarks, then Q6
-// `olap load`             CSV -> PAX, compare file sizes
+// `olap load [table]`     CSV -> PAX, compare file sizes (default lineitem)
+// `olap join`             customer JOIN orders, prints the row count
 // `olap scans`            CSV vs PAX scan benchmarks
 // `olap q6 [runs]`        time TPC-H Q6 and print its answer
 // `olap q1`               run TPC-H Q1 once and print its 4 rows
 // `olap q1par [threads]`  the same on that many threads (default 1)
 // `olap q1scale`          time Q1 on 1 to 28 threads and print the speedups
+// `olap q3`               run TPC-H Q3 once and print its 10 rows
 // `olap limit <n>`        Scan -> Limit(n) over all of lineitem; prints rows when n <= 20
 // `olap like <col> <pat>` count lineitem rows WHERE <col> LIKE <pat>, e.g. l_shipmode '%AIR'
 // `olap years`            SELECT extract_year(l_shipdate), count(*) FROM lineitem GROUP BY 1
@@ -68,7 +71,9 @@ fn main() {
         "all" => load(&csv_path, &pax_path, schema)
             .and_then(|_| scan_benchmarks(&csv_path, &pax_path, schema))
             .and_then(|_| q6_benchmark(&pax_path, None, schema, &registry)),
-        "load" => load(&csv_path, &pax_path, schema),
+        "load" => load_table(&catalog, args.get(2)),
+        "join" => join_demo(),
+        "q3" => q3(&catalog, &registry),
         "scans" => scan_benchmarks(&csv_path, &pax_path, schema),
         "q6" => q6_benchmark(&pax_path, args.get(2), schema, &registry),
         "q1" => q1(&pax_path, schema, &registry),
@@ -103,7 +108,153 @@ fn main() {
     }
 }
 
-// CSV -> PAX: load lineitem, write it with our own writer, compare sizes.
+// `olap load [table]`: finds the table's schema and files, then loads it.
+fn load_table(catalog: &Catalog, table: Option<&String>) -> Result<(), String> {
+    let table = table.map(String::as_str).unwrap_or("lineitem");
+    let schema = catalog
+        .get(table)
+        .ok_or_else(|| format!("unknown table: {table}"))?;
+    let csv_path = format!("{}/{table}.csv", data_dir());
+    let pax_path = format!("{}/{table}.pax", data_dir());
+    load(&csv_path, &pax_path, schema)
+}
+
+// customer JOIN orders ON c_custkey = o_custkey, counting the joined rows.
+fn join_demo() -> Result<(), String> {
+    let customer = PaxFile::open(&format!("{}/customer.pax", data_dir()))?;
+    let orders = PaxFile::open(&format!("{}/orders.pax", data_dir()))?;
+    let build = Scan::new(Box::new(customer), vec![0], Vec::new()); // c_custkey
+    let probe = Scan::new(Box::new(orders), vec![1, 0], Vec::new()); // o_custkey, o_orderkey
+
+    let start = Instant::now();
+    let mut join = HashJoin::new(Box::new(build), 0, Box::new(probe), 0);
+    let mut rows = 0;
+    while let Some(chunk) = join.next()? {
+        rows += chunk.active_count;
+    }
+    println!("{rows} rows in {:?}", start.elapsed());
+    Ok(())
+}
+
+// A scan of the named columns of a table, plus their types (registry.call needs them).
+// Position in `columns` = position in the scan's chunks.
+fn scan_table(
+    catalog: &Catalog,
+    table: &str,
+    columns: &[&str],
+) -> Result<(Scan, Vec<DataType>), String> {
+    let schema = catalog
+        .get(table)
+        .ok_or_else(|| format!("unknown table: {table}"))?;
+    let mut positions = Vec::new();
+    let mut types = Vec::new();
+    for name in columns {
+        let position = schema
+            .columns
+            .iter()
+            .position(|c| c.name == *name)
+            .ok_or_else(|| format!("no column {name} in {table}"))?;
+        positions.push(position);
+        types.push(schema.columns[position].ty);
+    }
+    let file = PaxFile::open(&format!("{}/{table}.pax", data_dir()))?;
+    Ok((Scan::new(Box::new(file), positions, Vec::new()), types))
+}
+
+// Q3's first join: BUILDING customers (build) with orders before 1995-03-15 (probe).
+fn q3_customer_orders(catalog: &Catalog, registry: &Registry) -> Result<HashJoin, String> {
+    let (scan, types) = scan_table(catalog, "customer", &["c_custkey", "c_mktsegment"])?;
+    let building = Expr::Literal(Scalar::String("BUILDING".to_string()));
+    let predicate = registry.call("like", vec![Expr::Column(1), building], &types)?;
+    let customer = Filter::new(Box::new(scan), predicate);
+
+    let (scan, types) = scan_table(
+        catalog,
+        "orders",
+        &["o_custkey", "o_orderkey", "o_orderdate", "o_shippriority"],
+    )?;
+    let date = Expr::Literal(Scalar::Date(parse_date("1995-03-15")));
+    let predicate = registry.call("lt", vec![Expr::Column(2), date], &types)?;
+    let orders = Filter::new(Box::new(scan), predicate);
+
+    // ON c_custkey = o_custkey: column 0 on both sides.
+    Ok(HashJoin::new(Box::new(customer), 0, Box::new(orders), 0))
+}
+
+// SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)), o_orderdate, o_shippriority
+// Output: 0 l_orderkey, 1 o_orderdate, 2 o_shippriority, 3 revenue
+fn q3_plan(catalog: &Catalog, registry: &Registry) -> Result<HashAggregate, String> {
+    let customer_orders = q3_customer_orders(catalog, registry)?;
+
+    let (scan, types) = scan_table(
+        catalog,
+        "lineitem",
+        &["l_orderkey", "l_extendedprice", "l_discount", "l_shipdate"],
+    )?;
+    let date = Expr::Literal(Scalar::Date(parse_date("1995-03-15")));
+    let predicate = registry.call("gt", vec![Expr::Column(3), date], &types)?;
+    let lineitem = Filter::new(Box::new(scan), predicate);
+
+    // ON o_orderkey = l_orderkey. Output:
+    // 0 l_orderkey, 1 l_extendedprice, 2 l_discount, 3 l_shipdate,
+    // 4 o_custkey, 5 o_orderkey, 6 o_orderdate, 7 o_shippriority, 8 c_custkey, 9 c_mktsegment
+    let join = HashJoin::new(Box::new(customer_orders), 1, Box::new(lineitem), 0);
+
+    // `types` covers columns 0 to 3 of the join, which is all revenue uses.
+    let one = Expr::Literal(Scalar::F64(1.0));
+    let one_minus_discount = registry.call("subtract", vec![one, Expr::Column(2)], &types)?;
+    let revenue = registry.call(
+        "multiply",
+        vec![Expr::Column(1), one_minus_discount],
+        &types,
+    )?;
+    let exprs = vec![Expr::Column(0), Expr::Column(6), Expr::Column(7), revenue];
+    let project = Project::new(Box::new(join), exprs);
+
+    // GROUP BY l_orderkey, o_orderdate, o_shippriority
+    Ok(HashAggregate::new(
+        Box::new(project),
+        vec![0, 1, 2],
+        vec![AggFunc::Sum(3)],
+    ))
+}
+
+// Runs Q3 and prints its 10 rows. There is no Sort operator yet, so it sorts here.
+fn q3(catalog: &Catalog, registry: &Registry) -> Result<(), String> {
+    let start = Instant::now();
+    let mut plan = q3_plan(catalog, registry)?;
+    let mut rows: Vec<(f64, i32, String)> = Vec::new(); // revenue, o_orderdate, printed line
+    while let Some(chunk) = plan.next()? {
+        let columns: Vec<_> = chunk.columns.iter().map(|c| c.to_flat()).collect();
+        let (VectorData::Date(dates), VectorData::Float64(revenues)) =
+            (&columns[1].data, &columns[3].data)
+        else {
+            return Err("q3: expected a Date and a Float64 column".to_string());
+        };
+        for row in 0..chunk.active_count {
+            let line = format!(
+                "{} | {:.4} | {} | {}",
+                columns[0].data.format(row),
+                revenues[row],
+                columns[1].data.format(row),
+                columns[2].data.format(row),
+            );
+            rows.push((revenues[row], dates[row], line));
+        }
+    }
+    // ORDER BY revenue DESC, o_orderdate
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let elapsed = start.elapsed();
+
+    println!("l_orderkey | revenue | o_orderdate | o_shippriority");
+    for (_, _, line) in rows.iter().take(10) {
+        println!("{line}");
+    }
+    println!("{} groups in {:.3}s", rows.len(), elapsed.as_secs_f64());
+    Ok(())
+}
+
+// CSV -> PAX: load a table, write it with our own writer, compare sizes.
 fn load(csv_path: &str, pax_path: &str, schema: &TableSchema) -> Result<(), String> {
     let start = Instant::now();
     // load_csv gives values only; CSV has no NULLs, so every bitmap is all-valid.
@@ -124,7 +275,7 @@ fn load(csv_path: &str, pax_path: &str, schema: &TableSchema) -> Result<(), Stri
     pax::write(pax_path, schema, &columns).map_err(|e| format!("write failed: {e}"))?;
     println!("write pax: {:?}", start.elapsed());
 
-    let parquet_path = format!("{}/lineitem.parquet", data_dir());
+    let parquet_path = csv_path.replace(".csv", ".parquet");
     for path in [csv_path, parquet_path.as_str(), pax_path] {
         let bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         println!("{path}: {:.1} MB", bytes as f64 / 1e6);
